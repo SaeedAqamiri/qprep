@@ -41,7 +41,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-DEFAULT_MODEL = os.environ.get("QPREP_MODEL", "qwen3.8-flash")
+DEFAULT_MODEL = os.environ.get("QPREP_MODEL", "glm-5.3-flash")
 DEFAULT_STORE = Path(os.environ.get("QPREP_STORE", "prep"))
 DEFAULT_DPI = 150
 MAX_IMAGE_DIM = 1600

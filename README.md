@@ -37,7 +37,7 @@ model calls at all.
 
 ```bash
 # preprocess a PDF into prep/<slug>/
-python3 qprep.py process EXAM.pdf -o prep --model qwen3.8-flash -j 4
+python3 qprep.py process EXAM.pdf -o prep --model glm-5.3-flash -j 4
 
 # list processed exams
 python3 qprep.py list -o prep
@@ -71,7 +71,7 @@ prep/
 
 | Variable            | Default          | Meaning                                  |
 |---------------------|------------------|------------------------------------------|
-| `QPREP_MODEL`       | `qwen3.8-flash`  | default vision model                     |
+| `QPREP_MODEL`       | `glm-5.3-flash`  | default vision model                     |
 | `QPREP_STORE`       | `prep`           | store directory                          |
 | `QPREP_TIMEOUT`     | `120`            | per-request timeout (seconds)            |
 | `QPREP_ATTEMPTS`    | `2`              | attempts per page (with backoff on 429/5xx) |
