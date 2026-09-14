@@ -98,7 +98,13 @@ PAGE = """<!doctype html>
   .lightbox img {{ max-width:95vw; max-height:95vh; border-radius:8px; background:#fff; }}
   .err {{ color:var(--err); white-space:pre-wrap; }}
   a.img {{ color:var(--acc); }}
+  .qtext .katex, .q .opts .katex {{ direction:ltr; unicode-bidi:isolate; }}
+  .q .katex-display {{ margin:0.3em 0; }}
+  .mathsrc {{ direction:ltr; text-align:left; font-family:ui-monospace,monospace; font-size:12px; color:var(--mut); background:#0f1115; border:1px solid var(--line); border-radius:6px; padding:3px 6px; margin-top:4px; white-space:pre-wrap; word-break:break-word; }}
+  .srcwrap {{ margin-top:6px; }}
+  .srcwrap summary {{ cursor:pointer; color:var(--acc); font-size:12px; }}
 </style>
+<link rel="stylesheet" href="static/katex/katex.min.css">
 </head>
 <body>
 <div class="wrap">
@@ -131,6 +137,10 @@ PAGE = """<!doctype html>
   </div>
 </div>
 
+<script src="static/katex/katex.min.js"></script>
+<script src="static/katex/contrib/auto-render.min.js"></script>
+<script src="static/katex/contrib/copy-tex.min.js"></script>
+<script src="static/katex/contrib/mhchem.min.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 $("form").addEventListener("submit", async ev => {{
@@ -192,10 +202,13 @@ async function loadExams() {{
         const flag = q.suspect ? ' <span style="color:var(--err)">⚠</span>' : '';
         const edited = q.edited ? ' <span class="edited">✔ ویرایش‌شده</span>' : '';
         const btn = '<button class="editbtn" data-page="' + q.page + '" data-number="' + q.number + '">ویرایش</button>';
-        return '<div class="q" data-page="' + q.page + '" data-number="' + q.number + '">' +
+        const src = '<details class="srcwrap"><summary>LaTeX</summary><div class="mathsrc">' + esc(q.text) + (q.options && q.options.length ? '\\n' + esc(q.options.map((o,i)=>'('+(i+1)+') '+o).join('\\n')) : '') + '</div></details>';
+        const raw = encodeURIComponent(JSON.stringify({{text: q.text, options: q.options || []}}));
+        return '<div class="q" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + raw + '">' +
           '<div class="qhead"><span class="num">سوال ' + q.number + '</span> (صفحه ' + (q.page+1) + ')' + flag + edited + btn + '</div>' +
-          '<div class="qbody"><div class="qtext">' + q.text + '</div><div class="opts">' + opts + '</div></div>' + fig + full + warn + '</div>';
+          '<div class="qbody"><div class="qtext">' + esc(q.text) + '</div><div class="opts">' + esc(opts) + '</div></div>' + src + fig + full + warn + '</div>';
       }}).join('');
+      renderMath(ql);
       ql.querySelectorAll('[data-full]').forEach(el => {{
         el.onclick = ev => {{ ev.preventDefault(); showLightbox(el.getAttribute('data-full')); }};
       }});
@@ -219,17 +232,16 @@ function startEdit(btn, slug, base) {{
   if (card.querySelector(".editform")) return;
   const page = parseInt(btn.getAttribute("data-page"));
   const number = parseInt(btn.getAttribute("data-number"));
-  const text = card.querySelector(".qtext").textContent;
-  const opts = Array.from(card.querySelectorAll(".opts"))
-    .flatMap(el => el.textContent.split(/  +/))
-    .map(s => s.replace(/^\\\\([0-9]\\\\)\\\\s*/, "").trim())
-    .filter(Boolean);
+  let srcobj = {{text: "", options: []}};
+  try {{ srcobj = JSON.parse(decodeURIComponent(card.getAttribute("data-src") || "%7B%7D")); }} catch (e) {{}}
+  const text = srcobj.text || "";
+  const opts = (srcobj.options || []).slice();
   while (opts.length < 4) opts.push("");
   const form = document.createElement("div");
   form.className = "editform";
   form.innerHTML =
-    '<label>صورت سوال<br><textarea class="etext" rows="4">' + esc(text) + '</textarea></label>' +
-    opts.map((o,i) => '<label>گزینه ' + (i+1) + '<br><input class="eopt" value="' + esc(o) + '"></label>').join('') +
+    '<label>صورت سوال (فرمول‌ها را با LaTeX بنویسید، مثال: $\\\\int_0^1 x^2\\\\,dx$ یا $$\\\\frac{{a}}{{b}}$$)<br><textarea class="etext" rows="4" dir="ltr">' + esc(text) + '</textarea></label>' +
+    opts.map((o,i) => '<label>گزینه ' + (i+1) + '<br><input class="eopt" dir="ltr" value="' + esc(o) + '"></label>').join('') +
     '<div class="row" style="margin-top:8px"><button class="save">ثبت</button>' +
     '<button class="cancel">انصراف</button><span class="emsg"></span></div>';
   card.querySelector(".qbody").after(form);
@@ -247,6 +259,13 @@ function startEdit(btn, slug, base) {{
     optDiv.className = "opts";
     optDiv.textContent = newOpts.map((o,i) => '(' + (i+1) + ') ' + o).join('  ');
     card.querySelector(".qbody").appendChild(optDiv);
+    const ms = card.querySelector(".mathsrc");
+    if (ms) ms.textContent = body.text + (newOpts.length ? '\\n' + newOpts.map((o,i)=>'('+(i+1)+') '+o).join('\\n') : '');
+    const newRaw = encodeURIComponent(JSON.stringify({{text: body.text, options: newOpts}}));
+    card.setAttribute("data-src", newRaw);
+    card.querySelector(".qtext").textContent = body.text;
+    const ob = card.querySelector(".qbody");
+    renderMath(ob);
     if (!card.querySelector(".edited")) {{
       card.querySelector(".qhead").insertAdjacentHTML("beforeend", ' <span class="edited">✔ ویرایش‌شده</span>');
     }}
@@ -261,6 +280,20 @@ function showLightbox(src) {{
   ov.innerHTML = '<img src="' + src + '">';
   ov.onclick = () => ov.remove();
   document.body.appendChild(ov);
+}}
+function renderMath(el) {{
+  if (!window.renderMathInElement) return;
+  renderMathInElement(el, {{
+    delimiters: [
+      {{left:"$$", right:"$$", display:true}},
+      {{left:"\\\\[", right:"\\\\]", display:true}},
+      {{left:"$", right:"$", display:false}},
+      {{left:"\\\\(", right:"\\\\)", display:false}},
+      {{left:"\\\\begin{{equation}}", right:"\\\\end{{equation}}", display:true}}
+    ],
+    throwOnError: false,
+    errorColor: "#e5534b"
+  }});
 }}
 loadExams();
 </script>
@@ -348,6 +381,8 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path.startswith("/store/"):
             rel = u.path[len("/store/"):]
             self._serve_file(STORE / rel)
+        elif u.path.startswith("/static/"):
+            self._serve_file(HERE / u.path.lstrip("/"))
         else:
             self._json({"error": "not found"}, 404)
 
@@ -445,7 +480,8 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_file(self, path: Path):
         try:
             path = path.resolve()
-            if not str(path).startswith(str(STORE.resolve())):
+            allowed = str(path).startswith(str(STORE.resolve())) or str(path).startswith(str(HERE.resolve()))
+            if not allowed:
                 self._json({"error": "forbidden"}, 403)
                 return
             if not path.is_file():
