@@ -70,12 +70,14 @@ def load_avalai_config() -> tuple[str | None, str | None]:
     block = content.split("provider:", 1)[1].split("provider:", 1)[0] if "provider:" in content else ""
     api_key = base = None
     for line in block.splitlines():
-        m = re.search(r'apikey"?\s*[:=]\s*"?([^"\s]+)"?', line)
-        if m:
-            api_key = m.group(1)
-        m = re.search(r'baseURL"?\s*[:=]\s*"?([^"\s]+)"?', line)
-        if m:
-            base = m.group(1).rstrip("/")
+        if api_key is None:
+            m = re.search(r'apikey"?\s*[:=]\s*"?([^"\s]+)"?', line)
+            if m:
+                api_key = m.group(1)
+        if base is None:
+            m = re.search(r'baseURL"?\s*[:=]\s*"?([^"\s]+)"?', line)
+            if m:
+                base = m.group(1).rstrip("/")
     return api_key, base
 
 
