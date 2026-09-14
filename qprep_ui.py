@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""qprep_ui - a tiny web UI for qprep (PDF -> structured question store).
+
+Only the Python standard library + pillow are used. Start it with:
+
+    python3 qprep_ui.py            # serves http://127.0.0.1:8000
+
+Then upload a PDF; it is preprocessed page-by-page with the vision model and
+the structured result (question text, options, figure crops) is saved in the
+store so later question selection never needs the model again.
+"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import re
+import threading
+import traceback
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+
+import qprep
+
+HERE = Path(__file__).resolve().parent
+STORE = Path(__import__("os").environ.get("QPREP_STORE", "prep"))
+UPLOADS = STORE / "_uploads"
+JOBS: dict[str, dict] = {}
+LOCK = threading.Lock()
+
+
+def _progress(job_id: str):
+    def report(stage: str, done: int, total: int, msg: str):
+        with LOCK:
+            j = JOBS.get(job_id)
+            if j is not None:
+                j["stage"] = stage
+                j["done"] = done
+                j["total"] = total
+                j["message"] = msg
+    return report
+
+
+def run_job(job_id: str, pdf: Path, model: str, force: bool, concurrency: int):
+    try:
+        meta = qprep.preprocess(pdf, STORE, model=model, force=force,
+                                concurrency=concurrency, progress=_progress(job_id))
+        with LOCK:
+            JOBS[job_id].update(status="done", slug=meta["slug"], count=meta["count"],
+                                suspect=meta.get("suspect_count", 0))
+    except Exception as e:  # noqa: BLE001
+        with LOCK:
+            JOBS[job_id].update(status="error", error=str(e), trace=traceback.format_exc())
+
+
+PAGE = """<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>پیش‌پردازش آزمون‌ها</title>
+<style>
+  :root {{ --bg:#0f1115; --card:#191c23; --line:#2a2f3a; --fg:#e8eaed; --mut:#9aa3b2; --acc:#4f8cff; --ok:#37b978; --err:#e5534b; }}
+  * {{ box-sizing:border-box; }}
+  body {{ margin:0; background:var(--bg); color:var(--fg); font:15px/1.7 system-ui,Tahoma,sans-serif; }}
+  .wrap {{ max-width:960px; margin:0 auto; padding:24px; }}
+  h1 {{ font-size:22px; margin:0 0 4px; }}
+  .sub {{ color:var(--mut); margin:0 0 20px; }}
+  .card {{ background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px; margin-bottom:16px; }}
+  .row {{ display:flex; gap:10px; flex-wrap:wrap; align-items:center; }}
+  input[type=file] {{ color:var(--mut); }}
+  button {{ background:var(--acc); color:#fff; border:0; border-radius:8px; padding:9px 16px; cursor:pointer; font:inherit; }}
+  button:disabled {{ opacity:.5; cursor:default; }}
+  .bar {{ height:10px; background:#242833; border-radius:6px; overflow:hidden; margin-top:12px; }}
+  .bar > i {{ display:block; height:100%; width:0; background:var(--acc); transition:width .3s; }}
+  .status {{ color:var(--mut); margin-top:8px; min-height:22px; }}
+  .exam {{ border-top:1px solid var(--line); padding:12px 0; }}
+  .exam:first-child {{ border-top:0; }}
+  .exam b {{ font-size:16px; }}
+  .exam .meta {{ color:var(--mut); font-size:13px; }}
+  .q {{ border-top:1px dashed var(--line); margin-top:10px; padding-top:10px; }}
+  .q .num {{ color:var(--acc); font-weight:600; }}
+  .q .opts {{ color:var(--mut); font-size:13px; }}
+  .q img {{ max-width:220px; border:1px solid var(--line); border-radius:8px; margin-top:6px; display:block; }}
+  .q .thumb {{ cursor:zoom-in; }}
+  .lightbox {{ position:fixed; inset:0; background:rgba(0,0,0,.85); display:flex; align-items:center; justify-content:center; z-index:100; cursor:zoom-out; padding:24px; }}
+  .lightbox img {{ max-width:95vw; max-height:95vh; border-radius:8px; background:#fff; }}
+  .err {{ color:var(--err); white-space:pre-wrap; }}
+  a.img {{ color:var(--acc); }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>پیش‌پردازش آزمون‌ها</h1>
+  <p class="sub">یک فایل PDF بده تا سوال‌ها، گزینه‌ها و شکل‌ها یک‌بار استخراج و ذخیره شوند.</p>
+
+  <div class="card">
+    <form id="form" class="row">
+      <input type="file" id="pdf" accept="application/pdf" required>
+      <label class="row" style="color:var(--mut); gap:6px">مدل
+        <select id="model" style="background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
+          {options}
+        </select>
+      </label>
+      <label class="row" style="color:var(--mut); gap:6px">موازی
+        <input id="concurrency" type="number" min="1" max="16" value="{concurrency}" style="width:64px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
+      </label>
+      <label class="row" style="color:var(--mut); gap:6px">
+        <input type="checkbox" id="force"> دوباره پردازش
+      </label>
+      <button type="submit" id="go">پردازش</button>
+    </form>
+    <div class="bar"><i id="fill"></i></div>
+    <div class="status" id="status">آماده.</div>
+  </div>
+
+  <div class="card">
+    <b>آزمون‌های ذخیره‌شده</b>
+    <div id="exams">…</div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+$("form").addEventListener("submit", async ev => {{
+  ev.preventDefault();
+  const f = $("pdf").files[0];
+  if (!f) return;
+  $("go").disabled = true;
+  const fd = new FormData();
+  fd.append("pdf", f);
+  fd.append("model", $("model").value);
+  fd.append("concurrency", $("concurrency").value || "1");
+  fd.append("force", $("force").checked ? "1" : "0");
+  $("status").textContent = "آپلود…";
+  const r = await fetch("api/upload", {{ method: "POST", body: fd }});
+  if (!r.ok) {{ $("status").innerHTML = '<span class="err">خطای آپلود</span>'; $("go").disabled = false; return; }}
+  const {{ job }} = await r.json();
+  poll(job);
+}});
+
+async function poll(job) {{
+  const r = await fetch("api/progress?job=" + job);
+  const j = await r.json();
+  $("status").textContent = j.message || j.stage || "…";
+  const pct = j.total ? Math.round(100 * j.done / j.total) : (j.status === "done" ? 100 : 5);
+  $("fill").style.width = pct + "%";
+  if (j.status === "done" || j.status === "error") {{
+    $("go").disabled = false;
+    if (j.status === "done") $("status").innerHTML = '<span style="color:var(--ok)">تمام شد: ' + j.count + ' سوال' + (j.suspect ? ' — <span style="color:var(--err)">' + j.suspect + ' مشکوک</span>' : '') + '</span>';
+    else $("status").innerHTML = '<span class="err">' + (j.error || "خطا") + '</span>';
+    loadExams();
+    return;
+  }}
+  setTimeout(() => poll(job), 700);
+}}
+
+async function loadExams() {{
+  const r = await fetch("api/exams");
+  const exams = await r.json();
+  const box = $("exams");
+  if (!exams.length) {{ box.textContent = "(هنوز چیزی ذخیره نشده)"; return; }}
+  box.innerHTML = "";
+  for (const e of exams) {{
+    const div = document.createElement("div");
+    div.className = "exam";
+    div.innerHTML = '<b>' + e.file + '</b> <span class="meta">— ' + e.count + ' سوال / ' + e.page_count + ' صفحه' +
+      (e.suspect_count ? ' / <span style="color:var(--err)">' + e.suspect_count + ' مشکوک</span>' : '') + '</span> ' +
+      '<a class="img" href="#" data-slug="' + e.slug + '">نمایش سوال‌ها</a><div class="qlist"></div>';
+    div.querySelector("a").onclick = async ev => {{
+      ev.preventDefault();
+      const m = await (await fetch("api/exam?slug=" + e.slug)).json();
+      const ql = div.querySelector(".qlist");
+      ql.innerHTML = m.questions.map(q => {{
+        const opts = (q.options || []).map((o,i) => '(' + (i+1) + ') ' + o).join('  ');
+        const fig = q.figure_image ? '<img class="thumb" src="' + m.base + '/' + q.figure_image + '" data-full="' + m.base + '/' + q.figure_image + '">' : '';
+        const full = q.question_image ? '<a class="img" href="#" data-full="' + m.base + '/' + q.question_image + '">تصویر کامل سوال</a>' : '';
+        const warn = q.suspect ? '<div style="color:var(--err);font-size:12px">⚠ مشکوک: ' + (q.warnings||[]).join(' | ') + '</div>' : '';
+        const flag = q.suspect ? ' <span style="color:var(--err)">⚠</span>' : '';
+        return '<div class="q"><span class="num">سوال ' + q.number + '</span> (صفحه ' + (q.page+1) + ')' + flag + '<div>' + q.text + '</div><div class="opts">' + opts + '</div>' + fig + full + warn + '</div>';
+      }}).join('');
+      ql.querySelectorAll('[data-full]').forEach(el => {{
+        el.onclick = ev => {{ ev.preventDefault(); showLightbox(el.getAttribute('data-full')); }};
+      }});
+    }};
+    box.appendChild(div);
+  }}
+}}
+function showLightbox(src) {{
+  const ov = document.createElement("div");
+  ov.className = "lightbox";
+  ov.innerHTML = '<img src="' + src + '">';
+  ov.onclick = () => ov.remove();
+  document.body.appendChild(ov);
+}}
+loadExams();
+</script>
+</body>
+</html>
+"""
+
+
+def parse_multipart(body: bytes, boundary: bytes) -> dict[str, tuple[str, bytes]]:
+    """Minimal multipart/form-data parser (Python 3.13 removed cgi).
+
+    Returns {field_name: (filename, value_bytes)}; filename is "" for plain fields.
+    """
+    out: dict[str, tuple[str, bytes]] = {}
+    delim = b"--" + boundary
+    parts = body.split(delim)
+    for part in parts[1:]:
+        if part.strip() in (b"", b"--"):
+            continue
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        head, sep, data = part.partition(b"\r\n\r\n")
+        if not sep:
+            continue
+        if data.endswith(b"\r\n"):
+            data = data[:-2]
+        headers = {}
+        for line in head.split(b"\r\n"):
+            if b":" in line:
+                k, v = line.split(b":", 1)
+                headers[k.strip().lower()] = v.strip()
+        disp = headers.get(b"content-disposition", b"").decode("utf-8", "replace")
+        name = re.search(r'name="([^"]*)"', disp)
+        if not name:
+            continue
+        fname = re.search(r'filename="([^"]*)"', disp)
+        out[name.group(1)] = (fname.group(1) if fname else "", data)
+    return out
+
+
+def _render_page() -> str:
+    models = qprep.list_vlm_models() or [qprep.DEFAULT_MODEL]
+    default = qprep.DEFAULT_MODEL if qprep.DEFAULT_MODEL in models else models[0]
+    options = "".join(
+        f'<option value="{m}"{" selected" if m == default else ""}>{m}</option>'
+        for m in models
+    )
+    return PAGE.format(options=options, concurrency=qprep.DEFAULT_CONCURRENCY)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):  # quiet
+        pass
+
+    def _send(self, code: int, body: bytes, ctype="application/json"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        if u.path in ("/", "/index.html"):
+            self._send(200, _render_page().encode("utf-8"), "text/html")
+        elif u.path == "/api/exams":
+            self._json(qprep.load_index(STORE))
+        elif u.path == "/api/exam":
+            slug = parse_qs(u.query).get("slug", [""])[0]
+            try:
+                meta = qprep.load_meta(STORE, slug)
+            except qprep.QPrepError as e:
+                self._json({"error": str(e)}, 404)
+                return
+            meta = dict(meta)
+            meta["base"] = f"store/{slug}"
+            self._json(meta)
+        elif u.path == "/api/progress":
+            job = parse_qs(u.query).get("job", [""])[0]
+            with LOCK:
+                self._json(JOBS.get(job, {"status": "unknown"}))
+        elif u.path.startswith("/store/"):
+            rel = u.path[len("/store/"):]
+            self._serve_file(STORE / rel)
+        else:
+            self._json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        if u.path != "/api/upload":
+            self._json({"error": "not found"}, 404)
+            return
+        ctype = self.headers.get("Content-Type", "")
+        if "multipart/form-data" not in ctype:
+            self._json({"error": "expected multipart"}, 400)
+            return
+        m = re.search(r'boundary="?([^";]+)"?', ctype)
+        if not m:
+            self._json({"error": "no boundary"}, 400)
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length) if length else b""
+        form = parse_multipart(body, m.group(1).encode())
+        if "pdf" not in form:
+            self._json({"error": "no pdf field"}, 400)
+            return
+        filename, content = form["pdf"]
+        UPLOADS.mkdir(parents=True, exist_ok=True)
+        safe = Path(filename or "upload.pdf").name
+        dest = UPLOADS / f"{uuid.uuid4().hex[:8]}-{safe}"
+        dest.write_bytes(content)
+        model = (form.get("model", ("", b""))[1].decode("utf-8", "replace")) or qprep.DEFAULT_MODEL
+        try:
+            concurrency = int((form.get("concurrency", ("", b"1"))[1].decode("utf-8", "replace")) or "1")
+        except ValueError:
+            concurrency = 1
+        concurrency = max(1, min(16, concurrency))
+        force = form.get("force", ("", b""))[1] == b"1"
+        job = uuid.uuid4().hex[:12]
+        with LOCK:
+            JOBS[job] = {"status": "running", "stage": "queued", "done": 0, "total": 0,
+                         "message": "در صف…", "file": safe}
+        threading.Thread(target=run_job, args=(job, dest, model, force, concurrency), daemon=True).start()
+        self._json({"job": job})
+
+    def _serve_file(self, path: Path):
+        try:
+            path = path.resolve()
+            if not str(path).startswith(str(STORE.resolve())):
+                self._json({"error": "forbidden"}, 403)
+                return
+            if not path.is_file():
+                self._json({"error": "not found"}, 404)
+                return
+            ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            self._send(200, path.read_bytes(), ctype)
+        except OSError:
+            self._json({"error": "io"}, 500)
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser(prog="qprep_ui")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8010)
+    args = ap.parse_args()
+    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    print(f"[qprep_ui] http://{args.host}:{args.port}  (store: {STORE})")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
