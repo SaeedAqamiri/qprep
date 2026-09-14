@@ -398,27 +398,91 @@ PAGE_PROMPT = """این صفحه یک آزمون است. همهٔ سوال‌ه�
 بدون توضیح، بدون فرایند فکر، فقط JSON."""
 
 
+def _repair_json_text(text: str) -> str:
+    """Fix the most common small JSON mistakes a model makes.
+
+    Known offender: a missing comma between fields, e.g. ``"number":77"text"``.
+    """
+    # missing comma between a value and the next key:  77"text"  /  null"options"
+    text = re.sub(r'(\d)\s*"(\w+)"\s*:', r'\1,"\2":', text)
+    text = re.sub(r'(null|true|false)\s*"(\w+)"\s*:', r'\1,"\2":', text)
+    # stray quote after a value:  77","text":   ->  77,"text":
+    text = re.sub(r'(\d)"\s*,\s*"(\w+)"\s*:', r'\1,"\2":', text)
+    text = re.sub(r'"\s*"(\w+)"\s*:', r'","\1":', text)
+    # trailing comma before } or ]
+    text = re.sub(r",\s*([}\]])", r"\1", text)
+    return text
+
+
+def _iter_question_objects(text: str) -> list[str]:
+    """Yield balanced {...} substrings that look like question objects.
+
+    Scans from each ``{"number"`` marker (not the outer wrapper) so one broken
+    object cannot swallow the rest.
+    """
+    objs: list[str] = []
+    n = len(text)
+    for m in re.finditer(r'\{\s*"number"', text):
+        i = m.start()
+        depth = 0
+        in_str = False
+        esc = False
+        for j in range(i, n):
+            c = text[j]
+            if in_str:
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == '"':
+                    in_str = False
+                continue
+            if c == '"':
+                in_str = True
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    objs.append(text[i:j + 1])
+                    break
+    return objs
+
+
 def parse_json_reply(reply: str) -> dict:
-    """Best-effort extraction of the first JSON object from a model reply."""
+    """Best-effort extraction of the JSON object from a model reply.
+
+    Tries strict parsing first, then a repair pass, and finally salvages as many
+    complete question objects as possible so one bad field cannot discard a
+    whole page.
+    """
     text = reply.strip()
     text = re.sub(r"^```(?:json)?", "", text).strip()
     text = re.sub(r"```$", "", text).strip()
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        pass
+
+    for candidate in (text, _repair_json_text(text)):
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            pass
+
     start = text.find("{")
     if start == -1:
         raise QPrepError(f"no JSON object in reply: {reply[:200]!r}")
-    depth = 0
-    for i in range(start, len(text)):
-        if text[i] == "{":
-            depth += 1
-        elif text[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return json.loads(text[start:i + 1])
-    raise QPrepError(f"unbalanced JSON in reply: {reply[:200]!r}")
+
+    # salvage: parse each balanced {...} and keep those with a "number"
+    salvaged: list[dict] = []
+    for obj in _iter_question_objects(_repair_json_text(text[start:])):
+        try:
+            q = json.loads(obj)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(q, dict) and "number" in q:
+            salvaged.append(q)
+    if salvaged:
+        return {"questions": salvaged}
+    raise QPrepError(f"could not parse reply: {reply[:200]!r}")
+
 
 
 def normalize_bbox(bbox, w: int, h: int, pad_frac: float = 0.02) -> tuple[int, int, int, int] | None:
@@ -675,6 +739,29 @@ def load_meta(store: Path, slug: str) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _rewrite_index_without(store: Path, slug: str) -> None:
+    index_path = store / "index.json"
+    if not index_path.is_file():
+        return
+    try:
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        index = []
+    index = [e for e in index if e.get("slug") != slug]
+    index_path.write_text(json.dumps(index, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def delete_exam(store: Path, slug: str) -> None:
+    """Remove a processed exam (its folder and its index entry)."""
+    if not slug or "/" in slug or ".." in slug:
+        raise QPrepError(f"invalid slug: {slug!r}")
+    root = store / slug
+    if not root.is_dir():
+        raise QPrepError(f"no such processed exam: {slug}")
+    shutil.rmtree(root)
+    _rewrite_index_without(store, slug)
+
+
 def find_question(meta: dict, page: int, number: int) -> dict | None:
     """Locate a question record by (page, number)."""
     for q in meta.get("questions", []):
@@ -774,6 +861,20 @@ def cmd_show(args) -> int:
     return 0
 
 
+def cmd_delete(args) -> int:
+    store = Path(args.store)
+    try:
+        if not args.yes:
+            print(f"about to delete {store / args.slug}  (pass --yes to confirm)", file=sys.stderr)
+            return 1
+        delete_exam(store, args.slug)
+    except QPrepError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    print(f"[qprep] deleted {args.slug}")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="qprep", description="preprocess exam PDFs into a reusable question store")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -797,6 +898,12 @@ def main() -> int:
     p.add_argument("slug")
     p.add_argument("-o", "--store", default=str(DEFAULT_STORE))
     p.set_defaults(func=cmd_show)
+
+    p = sub.add_parser("delete", help="delete a processed exam from the store")
+    p.add_argument("slug")
+    p.add_argument("-o", "--store", default=str(DEFAULT_STORE))
+    p.add_argument("-y", "--yes", action="store_true", help="confirm deletion")
+    p.set_defaults(func=cmd_delete)
 
     args = ap.parse_args()
     return args.func(args)

@@ -178,8 +178,9 @@ async function loadExams() {{
     div.innerHTML = '<b>' + e.file + '</b> <span class="meta">— ' + e.count + ' سوال / ' + e.page_count + ' صفحه' +
       (e.suspect_count ? ' / <span style="color:var(--err)">' + e.suspect_count + ' مشکوک</span>' : '') +
       (e.edited_count ? ' / <span style="color:var(--ok)">' + e.edited_count + ' ویرایش‌شده</span>' : '') + '</span> ' +
-      '<a class="img" href="#" data-slug="' + e.slug + '">نمایش سوال‌ها</a><div class="qlist"></div>';
-    div.querySelector("a").onclick = async ev => {{
+      '<a class="img" href="#" data-slug="' + e.slug + '">نمایش سوال‌ها</a> ' +
+      '<a class="img del" href="#" data-slug="' + e.slug + '" style="color:var(--err)">حذف</a><div class="qlist"></div>';
+    div.querySelector("a:not(.del)").onclick = async ev => {{
       ev.preventDefault();
       const m = await (await fetch("api/exam?slug=" + e.slug)).json();
       const ql = div.querySelector(".qlist");
@@ -201,6 +202,13 @@ async function loadExams() {{
       ql.querySelectorAll('.editbtn').forEach(btn => {{
         btn.onclick = () => startEdit(btn, e.slug, m.base);
       }});
+    }};
+    div.querySelector("a.del").onclick = async ev => {{
+      ev.preventDefault();
+      if (!confirm("این آزمون پردازش‌شده و همه تصاویرش حذف شوند؟")) return;
+      const r = await fetch("api/delete", {{ method:"POST", headers:{{"Content-Type":"application/json"}}, body: JSON.stringify({{slug: e.slug}}) }});
+      if (r.ok) {{ div.remove(); }}
+      else {{ alert("خطا در حذف"); }}
     }};
     box.appendChild(div);
   }}
@@ -348,6 +356,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/edit":
             self._handle_edit()
             return
+        if u.path == "/api/delete":
+            self._handle_delete()
+            return
         if u.path != "/api/upload":
             self._json({"error": "not found"}, 404)
             return
@@ -414,6 +425,22 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(e)}, 404)
             return
         self._json({"ok": True, "question": q})
+
+    def _handle_delete(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._json({"error": "invalid json"}, 400)
+            return
+        slug = str(payload.get("slug", ""))
+        try:
+            qprep.delete_exam(STORE, slug)
+        except qprep.QPrepError as e:
+            self._json({"error": str(e)}, 404)
+            return
+        self._json({"ok": True})
 
     def _serve_file(self, path: Path):
         try:
