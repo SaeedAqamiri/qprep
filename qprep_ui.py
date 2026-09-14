@@ -85,6 +85,15 @@ PAGE = """<!doctype html>
   .q .opts {{ color:var(--mut); font-size:13px; }}
   .q img {{ max-width:220px; border:1px solid var(--line); border-radius:8px; margin-top:6px; display:block; }}
   .q .thumb {{ cursor:zoom-in; }}
+  .qhead {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
+  .edited {{ color:var(--ok); font-size:12px; font-weight:600; }}
+  .editbtn {{ background:#2a3550; color:#cfd8ea; border:1px solid var(--line); font-size:12px; padding:3px 10px; }}
+  .editform {{ margin-top:8px; padding:10px; border:1px dashed var(--line); border-radius:8px; display:grid; gap:8px; }}
+  .editform label {{ font-size:13px; color:var(--mut); display:block; }}
+  .editform textarea, .editform input {{ width:100%; background:#0f1115; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:6px 8px; font:inherit; }}
+  .editform .save {{ background:var(--ok); }}
+  .editform .cancel {{ background:#3a3f4b; }}
+  .emsg {{ color:var(--mut); font-size:12px; }}
   .lightbox {{ position:fixed; inset:0; background:rgba(0,0,0,.85); display:flex; align-items:center; justify-content:center; z-index:100; cursor:zoom-out; padding:24px; }}
   .lightbox img {{ max-width:95vw; max-height:95vh; border-radius:8px; background:#fff; }}
   .err {{ color:var(--err); white-space:pre-wrap; }}
@@ -167,7 +176,8 @@ async function loadExams() {{
     const div = document.createElement("div");
     div.className = "exam";
     div.innerHTML = '<b>' + e.file + '</b> <span class="meta">— ' + e.count + ' سوال / ' + e.page_count + ' صفحه' +
-      (e.suspect_count ? ' / <span style="color:var(--err)">' + e.suspect_count + ' مشکوک</span>' : '') + '</span> ' +
+      (e.suspect_count ? ' / <span style="color:var(--err)">' + e.suspect_count + ' مشکوک</span>' : '') +
+      (e.edited_count ? ' / <span style="color:var(--ok)">' + e.edited_count + ' ویرایش‌شده</span>' : '') + '</span> ' +
       '<a class="img" href="#" data-slug="' + e.slug + '">نمایش سوال‌ها</a><div class="qlist"></div>';
     div.querySelector("a").onclick = async ev => {{
       ev.preventDefault();
@@ -177,17 +187,66 @@ async function loadExams() {{
         const opts = (q.options || []).map((o,i) => '(' + (i+1) + ') ' + o).join('  ');
         const fig = q.figure_image ? '<img class="thumb" src="' + m.base + '/' + q.figure_image + '" data-full="' + m.base + '/' + q.figure_image + '">' : '';
         const full = q.question_image ? '<a class="img" href="#" data-full="' + m.base + '/' + q.question_image + '">تصویر کامل سوال</a>' : '';
-        const warn = q.suspect ? '<div style="color:var(--err);font-size:12px">⚠ مشکوک: ' + (q.warnings||[]).join(' | ') + '</div>' : '';
+        const warn = q.suspect ? '<div class="warn" style="color:var(--err);font-size:12px">⚠ مشکوک: ' + (q.warnings||[]).join(' | ') + '</div>' : '';
         const flag = q.suspect ? ' <span style="color:var(--err)">⚠</span>' : '';
-        return '<div class="q"><span class="num">سوال ' + q.number + '</span> (صفحه ' + (q.page+1) + ')' + flag + '<div>' + q.text + '</div><div class="opts">' + opts + '</div>' + fig + full + warn + '</div>';
+        const edited = q.edited ? ' <span class="edited">✔ ویرایش‌شده</span>' : '';
+        const btn = '<button class="editbtn" data-page="' + q.page + '" data-number="' + q.number + '">ویرایش</button>';
+        return '<div class="q" data-page="' + q.page + '" data-number="' + q.number + '">' +
+          '<div class="qhead"><span class="num">سوال ' + q.number + '</span> (صفحه ' + (q.page+1) + ')' + flag + edited + btn + '</div>' +
+          '<div class="qbody"><div class="qtext">' + q.text + '</div><div class="opts">' + opts + '</div></div>' + fig + full + warn + '</div>';
       }}).join('');
       ql.querySelectorAll('[data-full]').forEach(el => {{
         el.onclick = ev => {{ ev.preventDefault(); showLightbox(el.getAttribute('data-full')); }};
+      }});
+      ql.querySelectorAll('.editbtn').forEach(btn => {{
+        btn.onclick = () => startEdit(btn, e.slug, m.base);
       }});
     }};
     box.appendChild(div);
   }}
 }}
+
+function startEdit(btn, slug, base) {{
+  const card = btn.closest(".q");
+  if (card.querySelector(".editform")) return;
+  const page = parseInt(btn.getAttribute("data-page"));
+  const number = parseInt(btn.getAttribute("data-number"));
+  const text = card.querySelector(".qtext").textContent;
+  const opts = Array.from(card.querySelectorAll(".opts"))
+    .flatMap(el => el.textContent.split(/  +/))
+    .map(s => s.replace(/^\\\\([0-9]\\\\)\\\\s*/, "").trim())
+    .filter(Boolean);
+  while (opts.length < 4) opts.push("");
+  const form = document.createElement("div");
+  form.className = "editform";
+  form.innerHTML =
+    '<label>صورت سوال<br><textarea class="etext" rows="4">' + esc(text) + '</textarea></label>' +
+    opts.map((o,i) => '<label>گزینه ' + (i+1) + '<br><input class="eopt" value="' + esc(o) + '"></label>').join('') +
+    '<div class="row" style="margin-top:8px"><button class="save">ثبت</button>' +
+    '<button class="cancel">انصراف</button><span class="emsg"></span></div>';
+  card.querySelector(".qbody").after(form);
+  form.querySelector(".cancel").onclick = () => form.remove();
+  form.querySelector(".save").onclick = async () => {{
+    const newOpts = Array.from(form.querySelectorAll(".eopt")).map(i => i.value);
+    const body = {{ slug, page, number, text: form.querySelector(".etext").value, options: newOpts }};
+    form.querySelector(".emsg").textContent = "در حال ذخیره…";
+    const r = await fetch("api/edit", {{ method:"POST", headers:{{"Content-Type":"application/json"}}, body: JSON.stringify(body) }});
+    if (!r.ok) {{ form.querySelector(".emsg").innerHTML = '<span class="err">خطا در ذخیره</span>'; return; }}
+    form.remove();
+    card.querySelector(".qtext").textContent = body.text;
+    card.querySelectorAll(".opts").forEach(el => el.remove());
+    const optDiv = document.createElement("div");
+    optDiv.className = "opts";
+    optDiv.textContent = newOpts.map((o,i) => '(' + (i+1) + ') ' + o).join('  ');
+    card.querySelector(".qbody").appendChild(optDiv);
+    if (!card.querySelector(".edited")) {{
+      card.querySelector(".qhead").insertAdjacentHTML("beforeend", ' <span class="edited">✔ ویرایش‌شده</span>');
+    }}
+    const w = card.querySelector(".warn"); if (w) w.remove();
+  }};
+}}
+
+function esc(s) {{ return (s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }}
 function showLightbox(src) {{
   const ov = document.createElement("div");
   ov.className = "lightbox";
@@ -286,6 +345,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urlparse(self.path)
+        if u.path == "/api/edit":
+            self._handle_edit()
+            return
         if u.path != "/api/upload":
             self._json({"error": "not found"}, 404)
             return
@@ -321,6 +383,37 @@ class Handler(BaseHTTPRequestHandler):
                          "message": "در صف…", "file": safe}
         threading.Thread(target=run_job, args=(job, dest, model, force, concurrency), daemon=True).start()
         self._json({"job": job})
+
+    def _handle_edit(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._json({"error": "invalid json"}, 400)
+            return
+        slug = str(payload.get("slug", ""))
+        try:
+            page = int(payload.get("page"))
+            number = int(payload.get("number"))
+        except (TypeError, ValueError):
+            self._json({"error": "page/number required"}, 400)
+            return
+        options = payload.get("options")
+        if options is not None and not isinstance(options, list):
+            self._json({"error": "options must be a list"}, 400)
+            return
+        try:
+            q = qprep.save_question_edit(
+                STORE, slug, page, number,
+                text=payload.get("text"),
+                options=[str(o) for o in options] if options is not None else None,
+                reset=bool(payload.get("reset")),
+            )
+        except qprep.QPrepError as e:
+            self._json({"error": str(e)}, 404)
+            return
+        self._json({"ok": True, "question": q})
 
     def _serve_file(self, path: Path):
         try:

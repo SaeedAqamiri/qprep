@@ -599,6 +599,7 @@ def preprocess(pdf: Path, store: Path, model: str = DEFAULT_MODEL, dpi: int = DE
         "page_count": count,
         "count": len(all_questions),
         "suspect_count": sum(1 for r in all_questions if r.get("suspect")),
+        "edited_count": sum(1 for r in all_questions if r.get("edited")),
         "pages": pages_meta,
         "questions": all_questions,
     }
@@ -623,9 +624,10 @@ def _update_index(store: Path, meta: dict) -> None:
         "slug": meta["slug"],
         "file": meta["file"],
         "source": meta["source"],
-        "count": meta["count"],
+        "count": meta.get("count", 0),
         "suspect_count": meta.get("suspect_count", 0),
-        "page_count": meta["page_count"],
+        "edited_count": meta.get("edited_count", 0),
+        "page_count": meta.get("page_count", 0),
     })
     index.sort(key=lambda e: e["slug"])
     index_path.write_text(json.dumps(index, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -646,6 +648,55 @@ def load_meta(store: Path, slug: str) -> dict:
     if not path.is_file():
         raise QPrepError(f"no such processed exam: {slug}")
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def find_question(meta: dict, page: int, number: int) -> dict | None:
+    """Locate a question record by (page, number)."""
+    for q in meta.get("questions", []):
+        if q.get("page") == page and q.get("number") == number:
+            return q
+    return None
+
+
+def save_question_edit(store: Path, slug: str, page: int, number: int,
+                       text: str | None = None,
+                       options: list[str] | None = None,
+                       reset: bool = False) -> dict:
+    """Apply a human edit to one question and persist meta.json.
+
+    Records ``edited=True`` (with a timestamp) so the review is visible later.
+    Because a human has reviewed the question, any automated ``suspect`` flag is
+    cleared. With ``reset=True`` the stored record's text/options are cleared of
+    the edit marker (still keeps the current values).
+    """
+    import datetime
+
+    meta = load_meta(store, slug)
+    q = find_question(meta, page, number)
+    if q is None:
+        raise QPrepError(f"question {number} on page {page} not found in {slug}")
+
+    if text is not None:
+        q["text"] = text
+    if options is not None:
+        q["options"] = options
+
+    q["edited"] = not reset
+    if reset:
+        q.pop("edited_at", None)
+    else:
+        q["edited_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+    # human review resolves the automated suspicion
+    if not reset:
+        q.pop("suspect", None)
+        q.pop("warnings", None)
+
+    meta["suspect_count"] = sum(1 for r in meta.get("questions", []) if r.get("suspect"))
+    meta["edited_count"] = sum(1 for r in meta.get("questions", []) if r.get("edited"))
+    path = store / slug / "meta.json"
+    path.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    _update_index(store, meta)
+    return q
 
 
 # ---------------------------------------------------------------------------
