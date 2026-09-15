@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""exam_builder - compose a new exam (docx/HTML) from stored questions.
+
+Reads questions from one or more processed exams in the qprep store and writes
+a document in which the statement, options and figure images are laid out in
+RTL order. LaTeX formulas are converted to native Word equations (OMML) via the
+bundled KaTeX + mathml2omml Node helpers, so the .docx is fully editable and
+copyable inside Word.
+
+The UI uses build_docx()/build_html() directly; there is no separate CLI
+requirement, but build_from_store() is importable.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+LATEX2OMML_JS = HERE / "tools" / "latex2omml.js"
+
+# LaTeX math spans inside a statement: $...$ or $$...$$
+_MATH_SPAN = re.compile(r"\$\$(.+?)\$\$|\$(.+?)\$", re.S)
+
+
+class BuildError(RuntimeError):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# LaTeX -> OMML (batch, via node)
+# ---------------------------------------------------------------------------
+
+
+def _node_bin() -> str:
+    return shutil.which("node") or "node"
+
+
+def _sanitize_omml(s: str) -> str:
+    """mathml2omml leaves raw <, >, & inside <m:t>; XML requires them escaped."""
+    import html
+
+    def fix(m):
+        inner = m.group(1).replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+        return f'<m:t xml:space="preserve">{html.escape(inner, quote=False)}</m:t>'
+
+    return re.sub(r'<m:t xml:space="preserve">(.*?)</m:t>', fix, s, flags=re.S)
+
+
+def latex_to_omml_batch(latex_list: list[str]) -> list[str | None]:
+    """Convert many LaTeX strings to OMML in one node call."""
+    if not latex_list:
+        return []
+    if not LATEX2OMML_JS.is_file():
+        return [None] * len(latex_list)
+    payload = json.dumps({"items": latex_list}, ensure_ascii=False)
+    try:
+        proc = subprocess.run(
+            [_node_bin(), str(LATEX2OMML_JS)],
+            input=payload.encode("utf-8"), capture_output=True, timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return [None] * len(latex_list)
+    try:
+        data = json.loads(proc.stdout.decode("utf-8", "replace"))
+        items = data.get("items", [])
+    except json.JSONDecodeError:
+        return [None] * len(latex_list)
+    items = list(items) + [None] * (len(latex_list) - len(items))
+    return [_sanitize_omml(x) if x else None for x in items[: len(latex_list)]]
+
+
+# ---------------------------------------------------------------------------
+# split a mixed Persian/LaTeX string into runs
+# ---------------------------------------------------------------------------
+
+
+def split_math(text: str) -> list[tuple[str, str]]:
+    """Return a list of ('text', s) / ('math', latex) segments."""
+    out: list[tuple[str, str]] = []
+    pos = 0
+    for m in _MATH_SPAN.finditer(text):
+        if m.start() > pos:
+            out.append(("text", text[pos:m.start()]))
+        latex = m.group(1) if m.group(1) is not None else m.group(2)
+        out.append(("math", latex.strip()))
+        pos = m.end()
+    if pos < len(text):
+        out.append(("text", text[pos:]))
+    return out or [("text", text)]
+
+
+def collect_latex(questions: list[dict]) -> list[str]:
+    """All LaTeX snippets used by the given questions (for one batch convert)."""
+    seen: list[str] = []
+    for q in questions:
+        for src in [q.get("text", "")] + list(q.get("options") or []):
+            for kind, val in split_math(src):
+                if kind == "math":
+                    seen.append(val)
+    return seen
+
+
+# ---------------------------------------------------------------------------
+# DOCX
+# ---------------------------------------------------------------------------
+
+
+def _add_omml_paragraph_shim():
+    """import-side helper so failures are clear."""
+    try:
+        from docx import Document  # noqa: F401
+    except ImportError as e:  # pragma: no cover
+        raise BuildError(f"python-docx not available: {e}")
+
+
+def _set_run_rtl(run, font: str):
+    from docx.oxml.ns import qn
+    run.font.name = font
+    rPr = run._element.get_or_add_rPr()
+    rFonts = rPr.get_or_add_rFonts()
+    rFonts.set(qn("w:cs"), font)
+    rFonts.set(qn("w:eastAsia"), font)
+    rFonts.set(qn("w:ascii"), font)
+    rFonts.set(qn("w:hAnsi"), font)
+
+
+def _set_par_rtl(par):
+    from docx.oxml.ns import qn
+    pPr = par._element.get_or_add_pPr()
+    bidi = pPr.find(qn("w:bidi"))
+    if bidi is None:
+        bidi = pPr.makeelement(qn("w:bidi"), {})
+        pPr.append(bidi)
+    bidi.set(qn("w:val"), "1")
+
+
+def _append_omml(par, omml_xml: str):
+    """Append a raw <m:oMath> element to a paragraph."""
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+    xml = omml_xml
+    if "xmlns:m" not in xml:
+        xml = xml.replace("<m:oMath", f"<m:oMath {nsdecls('m','w')}", 1)
+    el = parse_xml(xml)
+    par._element.append(el)
+
+
+def _add_mixed_paragraph(doc, text: str, omml_by_latex: dict, font: str, size_pt: int = 11, bold=False):
+    from docx.shared import Pt
+    par = doc.add_paragraph()
+    _set_par_rtl(par)
+    for kind, val in split_math(text or ""):
+        if kind == "text" and val:
+            run = par.add_run(val)
+            _set_run_rtl(run, font)
+            run.bold = bold
+            run.font.size = Pt(size_pt)
+        elif kind == "math":
+            omml = omml_by_latex.get(val)
+            if omml:
+                _append_omml(par, omml)
+            else:  # fallback: show the raw latex
+                run = par.add_run(f"${val}$")
+                _set_run_rtl(run, font)
+                run.font.size = Pt(size_pt)
+    return par
+
+
+def _strip_option_label(s: str) -> str:
+    """Drop a leading '۱)' / '(2)' label the model may have kept in an option."""
+    return re.sub(r"^\s*[\(\[]?\s*(?:[1-4]|[۱-۴])\s*[\)\]]\s*", "", s or "").strip()
+
+
+def build_docx(store: Path, selections: list[dict], out_path: Path,
+               title: str = "آزمون", font: str = "Vazirmatn") -> Path:
+    """Build a .docx from selections.
+
+    ``selections`` is a list of ``{"slug":..., "page":int, "number":int}``.
+    """
+    _add_omml_paragraph_shim()
+    from docx import Document
+    from docx.shared import Pt, Cm
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+
+    # resolve question records (latest meta per slug)
+    questions: list[tuple[dict, Path]] = []
+    for sel in selections:
+        meta = json.loads((store / sel["slug"] / "meta.json").read_text(encoding="utf-8"))
+        q = next((x for x in meta["questions"]
+                  if x.get("page") == int(sel["page"]) and x.get("number") == int(sel["number"])), None)
+        if q is None:
+            raise BuildError(f"question {sel.get('number')} on page {sel.get('page')} not found in {sel.get('slug')}")
+        questions.append((q, store / sel["slug"]))
+
+    # one batch conversion of every formula
+    lats = collect_latex([q for q, _ in questions])
+    omml_items = latex_to_omml_batch(lats)
+    omml_by_latex = {l: o for l, o in zip(lats, omml_items) if o}
+
+    doc = Document()
+    style = doc.styles["Normal"]
+    style.font.name = font
+    style.font.size = Pt(11)
+
+    h = doc.add_heading(title, level=1)
+    for run in h.runs:
+        _set_run_rtl(run, font)
+    h.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    hpar = h._element.get_or_add_pPr()
+    from docx.oxml.ns import qn
+    bidi = hpar.makeelement(qn("w:bidi"), {}); bidi.set(qn("w:val"), "1"); hpar.append(bidi)
+
+    for idx, (q, base) in enumerate(questions, start=1):
+        # statement, prefixed by the new number
+        _add_mixed_paragraph(doc, f"{idx}) {q.get('text','')}", omml_by_latex, font, size_pt=11, bold=False)
+        # options
+        for oi, opt in enumerate(q.get("options") or [], start=1):
+            par = _add_mixed_paragraph(doc, f"{oi}) {_strip_option_label(opt)}", omml_by_latex, font, size_pt=10)
+            par.paragraph_format.left_indent = Cm(0.6)
+        # figure
+        fig = q.get("figure_image")
+        if fig and (base / fig).is_file():
+            par = doc.add_paragraph()
+            par.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            run = par.add_run()
+            run.add_picture(str(base / fig), width=Cm(10))
+        doc.add_paragraph("")  # spacer
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    doc.save(str(out_path))
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# HTML (self-contained, KaTeX via the served static assets or inline)
+# ---------------------------------------------------------------------------
+
+
+def build_html(store: Path, selections: list[dict], title: str = "آزمون") -> str:
+    import html as _html
+
+    rows = []
+    for idx, sel in enumerate(selections, start=1):
+        meta = json.loads((store / sel["slug"] / "meta.json").read_text(encoding="utf-8"))
+        q = next((x for x in meta["questions"]
+                  if x.get("page") == int(sel["page"]) and x.get("number") == int(sel["number"])), None)
+        if q is None:
+            continue
+        opts = "".join(
+            f'<div class="opt">({oi}) {_html.escape(o)}</div>'
+            for oi, o in enumerate(q.get("options") or [], start=1)
+        )
+        fig = q.get("figure_image")
+        figtag = ""
+        if fig:
+            figtag = f'<div class="figwrap"><img src="store/{sel["slug"]}/{fig}"></div>'
+        rows.append(
+            f'<div class="q"><div class="stmt">{idx}) {_html.escape(q.get("text",""))}</div>'
+            f'{opts}{figtag}</div>'
+        )
+    body = "\n".join(rows)
+    return f"""<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
+<link rel="stylesheet" href="static/katex/katex.min.css">
+<style>body{{font:15px system-ui,Tahoma;max-width:800px;margin:20px auto;padding:0 16px;line-height:1.9}}
+.q{{border-bottom:1px dashed #ccc;padding:10px 0}}.opt{{color:#333;padding-right:1.2em}}
+.figwrap img{{max-width:60%;border:1px solid #ddd}}.stmt{{font-weight:600}}</style></head>
+<body><h1>{_html.escape(title)}</h1>{body}
+<script src="static/katex/katex.min.js"></script>
+<script src="static/katex/contrib/auto-render.min.js"></script>
+<script>renderMathInElement(document.body,{{delimiters:[{{left:"$$",right:"$$",display:true}},{{left:"$",right:"$",display:false}}],throwOnError:false}});</script>
+</body></html>"""
+
+
+if __name__ == "__main__":
+    print("exam_builder is a library; use qprep_ui.py to build exams.", file=sys.stderr)

@@ -27,6 +27,7 @@ import qprep
 HERE = Path(__file__).resolve().parent
 STORE = Path(__import__("os").environ.get("QPREP_STORE", "prep"))
 UPLOADS = STORE / "_uploads"
+BUILD_DIR = STORE / "_builds"
 JOBS: dict[str, dict] = {}
 LOCK = threading.Lock()
 
@@ -114,6 +115,19 @@ PAGE = """<!doctype html>
   .figcanvas {{ max-width:88vw; max-height:78vh; display:block; cursor:crosshair; background:#fff; }}
   .cropfoot {{ margin-top:8px; }}
   .cropstagemsg {{ color:var(--mut); font-size:12px; }}
+  .tabs {{ display:flex; gap:6px; margin-bottom:16px; }}
+  .tab {{ padding:8px 18px; border:1px solid var(--line); border-radius:8px; cursor:pointer; color:var(--mut); background:transparent; }}
+  .tab.active {{ background:var(--acc); color:#fff; border-color:var(--acc); }}
+  .tabpage {{ display:none; }}
+  .tabpage.active {{ display:block; }}
+  .bk {{ border:1px solid var(--line); border-radius:10px; padding:12px; margin-bottom:12px; }}
+  .bk h3 {{ margin:0 0 8px; font-size:15px; }}
+  .qsel {{ display:flex; gap:8px; align-items:flex-start; padding:8px 0; border-top:1px dashed var(--line); }}
+  .qsel:first-child {{ border-top:0; }}
+  .qsel input[type=checkbox] {{ margin-top:4px; }}
+  .qsel .qmeta {{ color:var(--mut); font-size:12px; }}
+  .qsel img {{ max-height:70px; border:1px solid var(--line); border-radius:6px; display:block; margin-top:4px; }}
+  .buildbar {{ position:sticky; bottom:0; background:var(--card); border-top:1px solid var(--line); padding:10px; display:flex; gap:10px; align-items:center; }}
 </style>
 <link rel="stylesheet" href="static/katex/katex.min.css">
 </head>
@@ -122,6 +136,12 @@ PAGE = """<!doctype html>
   <h1>پیش‌پردازش آزمون‌ها</h1>
   <p class="sub">یک فایل PDF بده تا سوال‌ها، گزینه‌ها و شکل‌ها یک‌بار استخراج و ذخیره شوند.</p>
 
+  <div class="tabs">
+    <button class="tab active" data-tab="prep">پیش‌پردازش</button>
+    <button class="tab" data-tab="build">آزمون‌ساز</button>
+  </div>
+
+  <div id="tab-prep" class="tabpage active">
   <div class="card">
     <form id="form" class="row">
       <input type="file" id="pdf" accept="application/pdf" required>
@@ -146,6 +166,24 @@ PAGE = """<!doctype html>
     <b>آزمون‌های ذخیره‌شده</b>
     <div id="exams">…</div>
   </div>
+  </div><!-- /tab-prep -->
+
+  <div id="tab-build" class="tabpage">
+    <div class="card">
+      <b>انتخاب آزمون‌ها</b>
+      <div id="buildExams" style="margin-top:8px"></div>
+      <div class="row" style="margin-top:10px">
+        <button id="loadQs">نمایش سوال‌ها</button>
+        <span class="status" id="buildStatus"></span>
+      </div>
+    </div>
+    <div id="buildQuestions"></div>
+    <div class="buildbar" style="display:none" id="buildBar">
+      <b><span id="selCount">۰</span> سوال انتخاب شده</b>
+      <input id="examTitle" placeholder="عنوان آزمون" value="آزمون" style="background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;flex:1">
+      <button id="buildDocx">ساخت فایل Word</button>
+    </div>
+  </div><!-- /tab-build -->
 </div>
 
 <script src="static/katex/katex.min.js"></script>
@@ -446,6 +484,71 @@ function renderMath(el) {{
     errorColor: "#e5534b"
   }});
 }}
+// ---- tabs ----
+document.querySelectorAll(".tab").forEach(t => {{
+  t.onclick = () => {{
+    document.querySelectorAll(".tab").forEach(x => x.classList.toggle("active", x === t));
+    document.querySelectorAll(".tabpage").forEach(p => p.classList.remove("active"));
+    document.getElementById("tab-" + t.getAttribute("data-tab")).classList.add("active");
+    if (t.getAttribute("data-tab") === "build") loadBuildExams();
+  }};
+}});
+
+// ---- exam builder ----
+let BUILD_EXAMS = [];
+async function loadBuildExams() {{
+  const r = await fetch("api/exams");
+  BUILD_EXAMS = await r.json();
+  const box = $("buildExams");
+  if (!BUILD_EXAMS.length) {{ box.textContent = "(هنوز آزمونی پردازش نشده)"; return; }}
+  box.innerHTML = BUILD_EXAMS.map(e =>
+    '<label class="row" style="gap:6px;margin-bottom:4px"><input type="checkbox" class="bexam" value="' + e.slug + '"> ' +
+    e.file + ' <span class="qmeta">(' + e.count + ' سوال)</span></label>').join('');
+}}
+$("loadQs").onclick = async () => {{
+  const slugs = Array.from(document.querySelectorAll(".bexam:checked")).map(c => c.value);
+  const box = $("buildQuestions");
+  if (!slugs.length) {{ $("buildStatus").textContent = "هیچ آزمونی انتخاب نشده"; return; }}
+  $("buildStatus").textContent = "در حال بارگذاری…";
+  box.innerHTML = "";
+  for (const slug of slugs) {{
+    const m = await (await fetch("api/exam?slug=" + slug)).json();
+    const bk = document.createElement("div");
+    bk.className = "bk";
+    bk.innerHTML = '<h3>' + m.file + '</h3>' + (m.questions || []).map(q => {{
+      const opts = (q.options || []).map((o,i) => '(' + (i+1) + ') ' + o).join('  ');
+      const fig = q.figure_image ? '<img src="' + m.base + '/' + q.figure_image + '">' : '';
+      return '<label class="qsel"><input type="checkbox" class="qpick" data-slug="' + slug + '" data-page="' + q.page + '" data-number="' + q.number + '">' +
+        '<span><span class="qmeta">سوال ' + q.number + ' (صفحه ' + (q.page+1) + ')</span><div class="qtext">' + esc(q.text) + '</div><div class="opts">' + esc(opts) + '</div>' + fig + '</span></label>';
+    }}).join('');
+    box.appendChild(bk);
+    renderMath(bk);
+  }}
+  $("buildStatus").textContent = "";
+  $("buildBar").style.display = "flex";
+  updateSelCount();
+  box.querySelectorAll(".qpick").forEach(c => c.onchange = updateSelCount);
+}};
+function updateSelCount() {{
+  const n = document.querySelectorAll(".qpick:checked").length;
+  $("selCount").textContent = n;
+}}
+$("buildDocx").onclick = async () => {{
+  const picks = Array.from(document.querySelectorAll(".qpick:checked")).map(c => ({{
+    slug: c.getAttribute("data-slug"),
+    page: parseInt(c.getAttribute("data-page")),
+    number: parseInt(c.getAttribute("data-number")),
+  }}));
+  if (!picks.length) {{ $("buildStatus").textContent = "هیچ سوالی انتخاب نشده"; return; }}
+  $("buildStatus").textContent = "در حال ساخت فایل Word…";
+  const title = $("examTitle").value || "آزمون";
+  const r = await fetch("api/build", {{ method:"POST", headers:{{"Content-Type":"application/json"}},
+    body: JSON.stringify({{selections: picks, title}}) }});
+  const j = await r.json();
+  if (!r.ok) {{ $("buildStatus").innerHTML = '<span class="err">' + (j.error||"خطا") + '</span>'; return; }}
+  $("buildStatus").innerHTML = '<a class="img" href="' + j.url + '" download>دانلود فایل Word</a>';
+  window.location = j.url;
+}};
 loadExams();
 </script>
 </body>
@@ -532,6 +635,9 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path.startswith("/store/"):
             rel = u.path[len("/store/"):]
             self._serve_file(STORE / rel)
+        elif u.path.startswith("/build/"):
+            rel = u.path[len("/build/"):].lstrip("/")
+            self._serve_file(BUILD_DIR / rel)
         elif u.path.startswith("/static/"):
             self._serve_file(HERE / u.path.lstrip("/"))
         else:
@@ -553,6 +659,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if u.path == "/api/figure-image":
             self._handle_figure_image()
+            return
+        if u.path == "/api/build":
+            self._handle_build()
             return
         if u.path != "/api/upload":
             self._json({"error": "not found"}, 404)
@@ -704,6 +813,30 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(e)}, 404)
             return
         self._json({"ok": True})
+
+    def _handle_build(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._json({"error": "invalid json"}, 400)
+            return
+        selections = payload.get("selections") or []
+        if not selections:
+            self._json({"error": "no selections"}, 400)
+            return
+        title = str(payload.get("title") or "آزمون")
+        BUILD_DIR.mkdir(parents=True, exist_ok=True)
+        name = f"exam-{uuid.uuid4().hex[:8]}.docx"
+        out = BUILD_DIR / name
+        try:
+            import exam_builder
+            exam_builder.build_docx(STORE, selections, out, title=title)
+        except Exception as e:  # noqa: BLE001
+            self._json({"error": f"build failed: {e}"}, 500)
+            return
+        self._json({"ok": True, "url": f"build/{name}", "name": name})
 
     def _serve_file(self, path: Path):
         try:
