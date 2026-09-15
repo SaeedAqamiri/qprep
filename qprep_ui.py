@@ -103,6 +103,13 @@ PAGE = """<!doctype html>
   .mathsrc {{ direction:ltr; text-align:left; font-family:ui-monospace,monospace; font-size:12px; color:var(--mut); background:#0f1115; border:1px solid var(--line); border-radius:6px; padding:3px 6px; margin-top:4px; white-space:pre-wrap; word-break:break-word; }}
   .srcwrap {{ margin-top:6px; }}
   .srcwrap summary {{ cursor:pointer; color:var(--acc); font-size:12px; }}
+  .figbtn {{ background:#2f3a2a; color:#d6e8c8; border:1px solid var(--line); font-size:12px; padding:3px 10px; }}
+  .cropov {{ position:fixed; inset:0; background:rgba(0,0,0,.9); z-index:200; display:flex; align-items:center; justify-content:center; padding:16px; }}
+  .cropbox {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; max-width:96vw; max-height:96vh; overflow:auto; }}
+  .crophead {{ margin-bottom:8px; color:var(--mut); font-size:13px; }}
+  .cropstage {{ position:relative; display:inline-block; cursor:crosshair; line-height:0; }}
+  .cropimg {{ max-width:88vw; max-height:78vh; display:block; user-select:none; }}
+  .selbox {{ position:absolute; border:2px solid var(--acc); background:rgba(79,140,255,.25); pointer-events:none; }}
 </style>
 <link rel="stylesheet" href="static/katex/katex.min.css">
 </head>
@@ -202,10 +209,12 @@ async function loadExams() {{
         const flag = q.suspect ? ' <span style="color:var(--err)">⚠</span>' : '';
         const edited = q.edited ? ' <span class="edited">✔ ویرایش‌شده</span>' : '';
         const btn = '<button class="editbtn" data-page="' + q.page + '" data-number="' + q.number + '">ویرایش</button>';
+        const figbtn = q.figure_image ? '<button class="figbtn" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + m.base + '/' + q.page_image + '">ویرایش شکل</button>' : '';
+        const figsaved = q.figure_edited ? ' <span class="edited">✔ شکل ویرایش‌شده</span>' : '';
         const src = '<details class="srcwrap"><summary>LaTeX</summary><div class="mathsrc">' + esc(q.text) + (q.options && q.options.length ? '\\n' + esc(q.options.map((o,i)=>'('+(i+1)+') '+o).join('\\n')) : '') + '</div></details>';
         const raw = encodeURIComponent(JSON.stringify({{text: q.text, options: q.options || []}}));
         return '<div class="q" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + raw + '">' +
-          '<div class="qhead"><span class="num">سوال ' + q.number + '</span> (صفحه ' + (q.page+1) + ')' + flag + edited + btn + '</div>' +
+          '<div class="qhead"><span class="num">سوال ' + q.number + '</span> (صفحه ' + (q.page+1) + ')' + flag + edited + figsaved + btn + figbtn + '</div>' +
           '<div class="qbody"><div class="qtext">' + esc(q.text) + '</div><div class="opts">' + esc(opts) + '</div></div>' + src + fig + full + warn + '</div>';
       }}).join('');
       renderMath(ql);
@@ -214,6 +223,9 @@ async function loadExams() {{
       }});
       ql.querySelectorAll('.editbtn').forEach(btn => {{
         btn.onclick = () => startEdit(btn, e.slug, m.base);
+      }});
+      ql.querySelectorAll('.figbtn').forEach(btn => {{
+        btn.onclick = () => startFigureEdit(btn, e.slug);
       }});
     }};
     div.querySelector("a.del").onclick = async ev => {{
@@ -274,6 +286,70 @@ function startEdit(btn, slug, base) {{
 }}
 
 function esc(s) {{ return (s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }}
+
+function startFigureEdit(btn, slug) {{
+  const card = btn.closest(".q");
+  const page = parseInt(btn.getAttribute("data-page"));
+  const number = parseInt(btn.getAttribute("data-number"));
+  const src = btn.getAttribute("data-src");
+  const ov = document.createElement("div");
+  ov.className = "cropov";
+  ov.innerHTML =
+    '<div class="cropbox">' +
+      '<div class="crophead">روی تصویر صفحه، کادر شکل را بکشید (دقیقاً همان بخشی که باید در آزمون جدید بیاید).' +
+      ' <button class="savefig">ثبت شکل</button> <button class="cancelfig">انصراف</button> <span class="fmsg"></span></div>' +
+      '<div class="cropstage"><img class="cropimg" src="' + src + '"><div class="selbox" style="display:none"></div></div>' +
+    '</div>';
+  document.body.appendChild(ov);
+  const img = ov.querySelector(".cropimg");
+  const sel = ov.querySelector(".selbox");
+  let sx=0, sy=0, dragging=false, rect=null;
+
+  function rel(e, r) {{
+    return [Math.max(0, Math.min(r.width, e.clientX - r.left)),
+            Math.max(0, Math.min(r.height, e.clientY - r.top))];
+  }}
+  function onDown(e) {{
+    const r = img.getBoundingClientRect();
+    [sx, sy] = rel(e, r); dragging = true;
+    sel.style.display = "block";
+    sel.style.left = sx+"px"; sel.style.top = sy+"px"; sel.style.width="0"; sel.style.height="0";
+  }}
+  function onMove(e) {{
+    if (!dragging) return;
+    const r = img.getBoundingClientRect();
+    const [cx, cy] = rel(e, r);
+    const x=Math.min(sx,cx), y=Math.min(sy,cy), w=Math.abs(cx-sx), h=Math.abs(cy-sy);
+    sel.style.left=x+"px"; sel.style.top=y+"px"; sel.style.width=w+"px"; sel.style.height=h+"px";
+    rect = {{x, y, w, h, rw: r.width, rh: r.height}};
+  }}
+  function onUp() {{ dragging = false; }}
+  sel.parentElement.addEventListener("mousedown", onDown);
+  window.addEventListener("mousemove", onMove);
+  window.addEventListener("mouseup", onUp);
+
+  ov.querySelector(".cancelfig").onclick = () => {{
+    window.removeEventListener("mousemove", onMove); window.removeEventListener("mouseup", onUp); ov.remove();
+  }};
+  ov.querySelector(".savefig").onclick = async () => {{
+    if (!rect || rect.w < 5 || rect.h < 5) {{ ov.querySelector(".fmsg").innerHTML = '<span class="err">کادری انتخاب نشده</span>'; return; }}
+    const bbox = [rect.x/rect.rw, rect.y/rect.rh, (rect.x+rect.w)/rect.rw, (rect.y+rect.h)/rect.rh];
+    ov.querySelector(".fmsg").textContent = "در حال ذخیره…";
+    const r = await fetch("api/figure", {{ method:"POST", headers:{{"Content-Type":"application/json"}},
+      body: JSON.stringify({{slug, page, number, bbox}}) }});
+    const j = await r.json();
+    if (!r.ok) {{ ov.querySelector(".fmsg").innerHTML = '<span class="err">' + (j.error||"خطا") + '</span>'; return; }}
+    // refresh the question's figure thumbnail
+    const im = card.querySelector("img.thumb");
+    const bust = "?t=" + Date.now();
+    if (im) {{ im.src = j.question.figure_image ? ("store/" + slug + "/" + j.question.figure_image + bust) : im.src; }}
+    if (!card.querySelector(".figedited")) {{
+      card.querySelector(".qhead").insertAdjacentHTML("beforeend", ' <span class="edited figedited">✔ شکل ویرایش‌شده</span>');
+    }}
+    window.removeEventListener("mousemove", onMove); window.removeEventListener("mouseup", onUp); ov.remove();
+  }};
+}}
+
 function showLightbox(src) {{
   const ov = document.createElement("div");
   ov.className = "lightbox";
@@ -394,6 +470,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/delete":
             self._handle_delete()
             return
+        if u.path == "/api/figure":
+            self._handle_figure()
+            return
         if u.path != "/api/upload":
             self._json({"error": "not found"}, 404)
             return
@@ -458,6 +537,28 @@ class Handler(BaseHTTPRequestHandler):
             )
         except qprep.QPrepError as e:
             self._json({"error": str(e)}, 404)
+            return
+        self._json({"ok": True, "question": q})
+
+    def _handle_figure(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._json({"error": "invalid json"}, 400)
+            return
+        slug = str(payload.get("slug", ""))
+        try:
+            page = int(payload.get("page"))
+            number = int(payload.get("number"))
+        except (TypeError, ValueError):
+            self._json({"error": "page/number required"}, 400)
+            return
+        try:
+            q = qprep.recrop_figure(STORE, slug, page, number, payload.get("bbox"))
+        except qprep.QPrepError as e:
+            self._json({"error": str(e)}, 400)
             return
         self._json({"ok": True, "question": q})
 

@@ -394,8 +394,24 @@ def cross_check(rec: dict, layer: dict) -> list[str]:
 
 PAGE_PROMPT = """این صفحه یک آزمون است. همهٔ سوال‌های آن را استخراج کن، فقط JSON:
 {"questions":[{"number":N,"text":"صورت کامل سوال","options":["گزینه۱","گزینه۲","گزینه۳","گزینه۴"],"has_figure":true,"question_bbox":[x0,y0,x1,y1],"figure_bbox":[x0,y0,x1,y1]}]}
-قواعد: تمام سوال‌ها به ترتیب شماره؛ فرمول با یونیکد (مثل y = 3 − 2f(−2x) و کسر مثل ۸/۵)؛ bbox نرمال‌شده 0..1 (x از چپ، y از بالا)؛ question_bbox کل سوال و figure_bbox فقط شکل، و اگر شکل نیست null؛ صفحهٔ بدون سوال {"questions":[]}.
+قواعد:
+- تمام سوال‌ها به ترتیب شماره.
+- همهٔ فرمول‌ها و نمادهای ریاضی/شیمی را با LaTeX بنویس و داخل $...$ بگذار. مثال‌ها: $y=3-2f(-2x)$ ، $\\frac{8}{5}$ ، $KMnO_4 \\xrightarrow{\\Delta} K_2MnO_4 + MnO_2 + O_2$ ، $\\int_0^1 x^2\\,dx$ ، $g\\cdot mol^{-1}$.
+- در JSON، هر بک‌اسلش LaTeX را دوبار بنویس (مثلاً \\\\frac و \\\\int) تا JSON معتبر بماند. متن فارسی بیرون از $...$ بماند.
+- bbox نرمال‌شده 0..1 (x از چپ، y از بالا)؛ question_bbox کل سوال و figure_bbox فقط شکل، و اگر شکل نیست null؛ صفحهٔ بدون سوال {"questions":[]}.
 بدون توضیح، بدون فرایند فکر، فقط JSON."""
+
+
+def _double_latex_backslashes(text: str) -> str:
+    """Escape single backslashes before letters so LaTeX survives JSON.
+
+    The model is asked to emit ``\\\\frac`` but often writes ``\\frac``; JSON then
+    either errors (``\\int``) or mangles it (``\\frac`` -> form-feed). Doubling a
+    single backslash before a letter fixes both, without touching already doubled
+    ones. ``\\uXXXX`` (unicode escapes such as the Persian ZWNJ ``\\u200c``) is
+    left intact.
+    """
+    return re.sub(r"(?<!\\)\\(?!u[0-9a-fA-F]{4})([a-zA-Z])", r"\\\\\1", text)
 
 
 def _repair_json_text(text: str) -> str:
@@ -460,7 +476,7 @@ def parse_json_reply(reply: str) -> dict:
     text = re.sub(r"^```(?:json)?", "", text).strip()
     text = re.sub(r"```$", "", text).strip()
 
-    for candidate in (text, _repair_json_text(text)):
+    for candidate in (_double_latex_backslashes(text), text, _repair_json_text(text)):
         try:
             return json.loads(candidate)
         except json.JSONDecodeError:
@@ -737,6 +753,60 @@ def load_meta(store: Path, slug: str) -> dict:
     if not path.is_file():
         raise QPrepError(f"no such processed exam: {slug}")
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def recrop_figure(store: Path, slug: str, page: int, number: int,
+                  bbox: list[float]) -> dict:
+    """Re-crop the figure of a question from its page image using a normalized
+    [x0,y0,x1,y1] box (0..1) supplied by the user. Replaces the figure image and
+    records the new box, marking the question as human-edited."""
+    from PIL import Image
+
+    if not bbox or len(bbox) != 4:
+        raise QPrepError("figure bbox must be [x0,y0,x1,y1]")
+    meta = load_meta(store, slug)
+    q = find_question(meta, page, number)
+    if q is None:
+        raise QPrepError(f"question {number} on page {page} not found in {slug}")
+
+    page_rel = q.get("page_image") or f"pages/page-{page:04d}.jpg"
+    page_path = store / slug / page_rel
+    if not page_path.is_file():
+        raise QPrepError(f"page image missing: {page_rel}")
+
+    try:
+        x0, y0, x1, y1 = (max(0.0, min(1.0, float(v))) for v in bbox)
+    except (TypeError, ValueError):
+        raise QPrepError("figure bbox values must be numbers")
+    if x1 - x0 < 0.01 or y1 - y0 < 0.01:
+        raise QPrepError("figure bbox too small")
+
+    with Image.open(page_path) as im:
+        W, H = im.size
+        box = (int(x0 * W), int(y0 * H), int(x1 * W), int(y1 * H))
+        if box[2] - box[0] < 8 or box[3] - box[1] < 8:
+            raise QPrepError("figure bbox too small")
+        name = q.get("figure_image", f"figures/q{number:03d}_p{page:04d}.jpg")
+        out = store / slug / name
+        out.parent.mkdir(parents=True, exist_ok=True)
+        im.crop(box).save(out, quality=92)
+
+    q["figure_bbox"] = [round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4)]
+    q["figure_image"] = name
+    q["has_figure"] = True
+    q["figure_edited"] = True
+    q["edited"] = True
+
+    import datetime
+
+    q["edited_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+    q.pop("suspect", None)
+    q.pop("warnings", None)
+    meta["suspect_count"] = sum(1 for r in meta.get("questions", []) if r.get("suspect"))
+    meta["edited_count"] = sum(1 for r in meta.get("questions", []) if r.get("edited"))
+    (store / slug / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    _update_index(store, meta)
+    return q
 
 
 def _rewrite_index_without(store: Path, slug: str) -> None:
