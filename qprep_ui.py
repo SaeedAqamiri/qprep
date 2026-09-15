@@ -209,6 +209,7 @@ async function loadExams() {{
         const opts = (q.options || []).map((o,i) => '(' + (i+1) + ') ' + o).join('  ');
         const fig = q.figure_image ? '<img class="thumb" src="' + m.base + '/' + q.figure_image + '" data-full="' + m.base + '/' + q.figure_image + '">' : '';
         const full = q.question_image ? '<a class="img" href="#" data-full="' + m.base + '/' + q.question_image + '">تصویر کامل سوال</a>' : '';
+        const pagefull = q.page_image ? ' <a class="img" href="#" data-full="' + m.base + '/' + q.page_image + '">تصویر کامل صفحه</a>' : '';
         const warn = q.suspect ? '<div class="warn" style="color:var(--err);font-size:12px">⚠ مشکوک: ' + (q.warnings||[]).join(' | ') + '</div>' : '';
         const flag = q.suspect ? ' <span style="color:var(--err)">⚠</span>' : '';
         const edited = q.edited ? ' <span class="edited">✔ ویرایش‌شده</span>' : '';
@@ -220,7 +221,7 @@ async function loadExams() {{
         const raw = encodeURIComponent(JSON.stringify({{text: q.text, options: q.options || []}}));
         return '<div class="q" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + raw + '">' +
           '<div class="qhead"><span class="num">سوال ' + q.number + '</span> (صفحه ' + (q.page+1) + ')' + flag + edited + figsaved + btn + figbtn + pagebtn + '</div>' +
-          '<div class="qbody"><div class="qtext">' + esc(q.text) + '</div><div class="opts">' + esc(opts) + '</div></div>' + src + fig + full + warn + '</div>';
+          '<div class="qbody"><div class="qtext">' + esc(q.text) + '</div><div class="opts">' + esc(opts) + '</div></div>' + src + fig + full + pagefull + warn + '</div>';
       }}).join('');
       renderMath(ql);
       ql.querySelectorAll('[data-full]').forEach(el => {{
