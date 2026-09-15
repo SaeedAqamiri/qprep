@@ -608,6 +608,25 @@ def slugify(pdf: Path) -> str:
     return s or "exam"
 
 
+def renumber_from_layer(recs: list[dict], layer: dict) -> list[dict]:
+    """Trust the printed question numbers from the text layer when possible.
+
+    Models often mis-read the printed label (e.g. reading the page/question id
+    "10" as a chapter prefix and turning 51 into 101, or 3 into 403). The text
+    layer's digits are reliable. When the layer yields exactly as many numbers
+    as the model produced records, use the layer numbers in order; otherwise
+    leave the model's numbers untouched.
+    """
+    if not recs or not layer:
+        return recs
+    layer_nums = sorted(int(k) for k in layer.keys())
+    if len(layer_nums) != len(recs):
+        return recs
+    for rec, num in zip(recs, layer_nums):
+        rec["number"] = num
+    return recs
+
+
 def _crop_save(page_img: Path, box, out_path: Path) -> bool:
     from PIL import Image
 
@@ -672,6 +691,9 @@ def preprocess(pdf: Path, store: Path, model: str = DEFAULT_MODEL, dpi: int = DE
             qs = extract_page(page_img, model, raw_dir)
         except QPrepError as e:
             return [], {"page": i, "image": f"pages/page-{i:04d}.jpg", "error": str(e), "count": 0}
+
+        # trust printed numbers from the text layer when counts agree
+        qs = renumber_from_layer(qs, layer)
 
         from PIL import Image
 
@@ -917,6 +939,47 @@ def edit_figure_pixels(store: Path, slug: str, page: int, number: int,
     q["edited"] = True
     import datetime
 
+    q["edited_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+    q.pop("suspect", None)
+    q.pop("warnings", None)
+    meta["suspect_count"] = sum(1 for r in meta.get("questions", []) if r.get("suspect"))
+    meta["edited_count"] = sum(1 for r in meta.get("questions", []) if r.get("edited"))
+    (store / slug / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    _update_index(store, meta)
+    return q
+
+
+def replace_figure_image(store: Path, slug: str, page: int, number: int,
+                         png_b64: str) -> dict:
+    """Replace a question's figure with a base64-encoded PNG produced in the UI
+    (after crop + erase). Marks the question as human-edited."""
+    import base64
+    import datetime
+
+    meta, q = _load_question_for_edit(store, slug, page, number)
+    try:
+        data = base64.b64decode(png_b64.split(",", 1)[-1])
+    except Exception as e:  # noqa: BLE001
+        raise QPrepError(f"invalid image data: {e}")
+    if len(data) < 100:
+        raise QPrepError("empty image")
+
+    name = q.get("figure_image") or f"figures/q{number:03d}_p{page:04d}.jpg"
+    out = store / slug / name
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(".png")
+    tmp.write_bytes(data)
+
+    from PIL import Image
+
+    with Image.open(tmp) as im:
+        im.convert("RGB").save(out, quality=92)
+    tmp.unlink(missing_ok=True)
+
+    q["figure_image"] = name
+    q["has_figure"] = True
+    q["figure_edited"] = True
+    q["edited"] = True
     q["edited_at"] = datetime.datetime.now().isoformat(timespec="seconds")
     q.pop("suspect", None)
     q.pop("warnings", None)

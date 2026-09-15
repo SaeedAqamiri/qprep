@@ -213,12 +213,13 @@ async function loadExams() {{
         const flag = q.suspect ? ' <span style="color:var(--err)">⚠</span>' : '';
         const edited = q.edited ? ' <span class="edited">✔ ویرایش‌شده</span>' : '';
         const btn = '<button class="editbtn" data-page="' + q.page + '" data-number="' + q.number + '">ویرایش</button>';
-        const figbtn = q.figure_image ? '<button class="figbtn" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + m.base + '/' + q.page_image + '">ویرایش شکل</button>' : '';
+        const figbtn = q.figure_image ? '<button class="figbtn" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + m.base + '/' + q.figure_image + '" data-mode="fig">ویرایش شکل</button>' : '';
+        const pagebtn = q.has_figure ? '<button class="figbtn" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + m.base + '/' + q.page_image + '" data-mode="page">از روی صفحه</button>' : '';
         const figsaved = q.figure_edited ? ' <span class="edited">✔ شکل ویرایش‌شده</span>' : '';
         const src = '<details class="srcwrap"><summary>LaTeX</summary><div class="mathsrc">' + esc(q.text) + (q.options && q.options.length ? '\\n' + esc(q.options.map((o,i)=>'('+(i+1)+') '+o).join('\\n')) : '') + '</div></details>';
         const raw = encodeURIComponent(JSON.stringify({{text: q.text, options: q.options || []}}));
         return '<div class="q" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + raw + '">' +
-          '<div class="qhead"><span class="num">سوال ' + q.number + '</span> (صفحه ' + (q.page+1) + ')' + flag + edited + figsaved + btn + figbtn + '</div>' +
+          '<div class="qhead"><span class="num">سوال ' + q.number + '</span> (صفحه ' + (q.page+1) + ')' + flag + edited + figsaved + btn + figbtn + pagebtn + '</div>' +
           '<div class="qbody"><div class="qtext">' + esc(q.text) + '</div><div class="opts">' + esc(opts) + '</div></div>' + src + fig + full + warn + '</div>';
       }}).join('');
       renderMath(ql);
@@ -229,7 +230,7 @@ async function loadExams() {{
         btn.onclick = () => startEdit(btn, e.slug, m.base);
       }});
       ql.querySelectorAll('.figbtn').forEach(btn => {{
-        btn.onclick = () => startFigureEdit(btn, e.slug);
+        btn.onclick = () => startFigureEdit(btn, e.slug, btn.getAttribute("data-mode"), btn.getAttribute("data-src"));
       }});
     }};
     div.querySelector("a.del").onclick = async ev => {{
@@ -291,11 +292,11 @@ function startEdit(btn, slug, base) {{
 
 function esc(s) {{ return (s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }}
 
-function startFigureEdit(btn, slug) {{
+function startFigureEdit(btn, slug, mode, src) {{
   const card = btn.closest(".q");
   const page = parseInt(btn.getAttribute("data-page"));
   const number = parseInt(btn.getAttribute("data-number"));
-  const pageSrc = btn.getAttribute("data-src");
+  const srcUrl = src;
   const ov = document.createElement("div");
   ov.className = "cropov";
   ov.innerHTML =
@@ -312,11 +313,21 @@ function startFigureEdit(btn, slug) {{
 
   function close() {{ cleanup(); ov.remove(); }}
   ov.querySelector(".cancelfig").onclick = close;
+  function refreshThumb(q) {{
+    const im = card.querySelector("img.thumb");
+    const bust = "?t=" + Date.now();
+    if (im && q.figure_image) im.src = "store/" + slug + "/" + q.figure_image + bust;
+    if (!card.querySelector(".figedited")) {{
+      card.querySelector(".qhead").insertAdjacentHTML("beforeend", ' <span class="edited figedited">✔ شکل ویرایش‌شده</span>');
+    }}
+  }}
 
-  // ---- stage 1: pick the crop box on the full page -------------------------
+  // ---- stage 1: pick the crop box (on the page, or on the current figure) ---
   function stageCrop() {{
-    head.textContent = "مرحله ۱: روی تصویر صفحه، کادر شکل را بکشید.";
-    stage.innerHTML = '<span class="cropstageinner"><img class="cropimg" src="' + pageSrc + '" draggable="false"><div class="selbox" style="display:none"></div></span>';
+    head.textContent = (mode === "fig")
+      ? "مرحله ۱: روی شکل فعلی، کادر بخش دلخواه را بکشید."
+      : "مرحله ۱: روی تصویر صفحه، کادر شکل را بکشید.";
+    stage.innerHTML = '<span class="cropstageinner"><img class="cropimg" src="' + srcUrl + '" draggable="false"><div class="selbox" style="display:none"></div></span>';
     foot.textContent = "برش";
     const img = stage.querySelector(".cropimg");
     const sel = stage.querySelector(".selbox");
@@ -339,38 +350,38 @@ function startFigureEdit(btn, slug) {{
     window.addEventListener("mouseup", onUp);
     cleanup = () => {{ window.removeEventListener("mousemove", onMove); window.removeEventListener("mouseup", onUp); }};
 
-    foot.onclick = async () => {{
+    foot.onclick = () => {{
       const fmsg = ov.querySelector(".fmsg");
       if (!rect || rect.w < 5 || rect.h < 5) {{ fmsg.innerHTML = '<span class="err">کادری انتخاب نشده</span>'; return; }}
-      const bbox = [rect.x/rect.rw, rect.y/rect.rh, (rect.x+rect.w)/rect.rw, (rect.y+rect.h)/rect.rh];
-      fmsg.textContent = "در حال برش…";
-      const r = await fetch("api/figure", {{ method:"POST", headers:{{"Content-Type":"application/json"}}, body: JSON.stringify({{slug, page, number, bbox}}) }});
-      const j = await r.json();
-      if (!r.ok) {{ fmsg.innerHTML = '<span class="err">' + (j.error||"خطا") + '</span>'; return; }}
       fmsg.textContent = "";
-      refreshThumb(card, slug, j.question);
-      stageErase("store/" + slug + "/" + j.question.figure_image + "?t=" + Date.now());
+      // crop on the client using the natural resolution of the source image
+      const nw = img.naturalWidth, nh = img.naturalHeight;
+      const cx = rect.x / rect.rw, cy = rect.y / rect.rh, cw = rect.w / rect.rw, chh = rect.h / rect.rh;
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.round(cw * nw));
+      c.height = Math.max(1, Math.round(chh * nh));
+      c.getContext("2d").drawImage(img, cx*nw, cy*nh, cw*nw, chh*nh, 0, 0, c.width, c.height);
+      stageErase(c.toDataURL("image/png"));
     }};
   }}
 
-  // ---- stage 2: erase parts of the cropped figure --------------------------
-  function stageErase(figSrc) {{
-    head.textContent = "مرحله ۲ (اختیاری): با قلم، بخش‌های اضافه را پاک کنید. دکمهٔ «پاک‌کردن» برای شروع از نو.";
+  // ---- stage 2: erase parts of the cropped figure ---------------------------
+  function stageErase(dataUrl) {{
+    head.textContent = "مرحله ۲ (اختیاری): با قلم، بخش‌های اضافه را پاک کنید.";
     stage.innerHTML = '<span class="cropstageinner"><canvas class="figcanvas"></canvas></span>';
-    foot.textContent = "ثبت پاک‌کن";
+    foot.textContent = "ثبت شکل";
     cleanup = () => {{}};
     const canvas = stage.querySelector(".figcanvas");
     const ctx = canvas.getContext("2d");
     const img = new Image();
-    const ops = [];
-    let drawing=false, cur=null;
+    let drawing=false;
 
     img.onload = () => {{
       canvas.width = img.naturalWidth; canvas.height = img.naturalHeight;
       ctx.drawImage(img, 0, 0);
     }};
     img.crossOrigin = "anonymous";
-    img.src = figSrc;
+    img.src = dataUrl;
 
     const pos = (e) => {{
       const r = canvas.getBoundingClientRect();
@@ -382,17 +393,17 @@ function startFigureEdit(btn, slug) {{
       ctx.fillStyle = "white";
       ctx.beginPath(); ctx.arc(p[0]*canvas.width, p[1]*canvas.height, r, 0, 2*Math.PI); ctx.fill();
     }}
-    function start(e) {{ drawing=true; const p=pos(e); cur={{type:"path", r:radiusFrac, points:[p]}}; dot(p); }}
+    let prev=null;
+    function start(e) {{ drawing=true; prev=pos(e); dot(prev); }}
     function move(e) {{
-      if (!drawing || !cur) return;
-      const p=pos(e); cur.points.push(p);
+      if (!drawing) return;
+      const p=pos(e);
       const r=radiusFrac*canvas.width;
       ctx.strokeStyle="white"; ctx.lineWidth=2*r; ctx.lineCap="round"; ctx.lineJoin="round";
-      const n=cur.points.length; const a=cur.points[n-2];
-      ctx.beginPath(); ctx.moveTo(a[0]*canvas.width,a[1]*canvas.height); ctx.lineTo(p[0]*canvas.width,p[1]*canvas.height); ctx.stroke();
-      dot(p);
+      ctx.beginPath(); ctx.moveTo(prev[0]*canvas.width,prev[1]*canvas.height); ctx.lineTo(p[0]*canvas.width,p[1]*canvas.height); ctx.stroke();
+      dot(p); prev=p;
     }}
-    function end() {{ if (cur && cur.points.length) ops.push(cur); cur=null; drawing=false; }}
+    function end() {{ drawing=false; prev=null; }}
     canvas.addEventListener("mousedown", start);
     canvas.addEventListener("mousemove", move);
     window.addEventListener("mouseup", end);
@@ -401,22 +412,13 @@ function startFigureEdit(btn, slug) {{
     foot.onclick = async () => {{
       const fmsg = ov.querySelector(".fmsg");
       fmsg.textContent = "در حال ذخیره…";
-      const r = await fetch("api/figure-edit", {{ method:"POST", headers:{{"Content-Type":"application/json"}},
-        body: JSON.stringify({{slug, page, number, ops, reset_base:false}}) }});
+      const r = await fetch("api/figure-image", {{ method:"POST", headers:{{"Content-Type":"application/json"}},
+        body: JSON.stringify({{slug, page, number, image: canvas.toDataURL("image/png")}}) }});
       const j = await r.json();
       if (!r.ok) {{ fmsg.innerHTML = '<span class="err">' + (j.error||"خطا") + '</span>'; return; }}
-      refreshThumb(card, slug, j.question);
+      refreshThumb(j.question);
       fmsg.innerHTML = '<span style="color:var(--ok)">ذخیره شد</span>';
     }};
-  }}
-
-  function refreshThumb(card, slug, q) {{
-    const im = card.querySelector("img.thumb");
-    const bust = "?t=" + Date.now();
-    if (im && q.figure_image) im.src = "store/" + slug + "/" + q.figure_image + bust;
-    if (!card.querySelector(".figedited")) {{
-      card.querySelector(".qhead").insertAdjacentHTML("beforeend", ' <span class="edited figedited">✔ شکل ویرایش‌شده</span>');
-    }}
   }}
 
   stageCrop();
@@ -548,6 +550,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/figure-edit":
             self._handle_figure_pixels()
             return
+        if u.path == "/api/figure-image":
+            self._handle_figure_image()
+            return
         if u.path != "/api/upload":
             self._json({"error": "not found"}, 404)
             return
@@ -661,7 +666,31 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json({"ok": True, "question": q})
 
+    def _handle_figure_image(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._json({"error": "invalid json"}, 400)
+            return
+        slug = str(payload.get("slug", ""))
+        try:
+            page = int(payload.get("page"))
+            number = int(payload.get("number"))
+        except (TypeError, ValueError):
+            self._json({"error": "page/number required"}, 400)
+            return
+        try:
+            q = qprep.replace_figure_image(STORE, slug, page, number, payload.get("image", ""))
+        except qprep.QPrepError as e:
+            self._json({"error": str(e)}, 400)
+            return
+        self._json({"ok": True, "question": q})
+
     def _handle_delete(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length else b""
         try:
             payload = json.loads(raw.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
