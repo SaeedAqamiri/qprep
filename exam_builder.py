@@ -120,6 +120,7 @@ def _add_omml_paragraph_shim():
 
 def _set_run_rtl(run, font: str):
     from docx.oxml.ns import qn
+    from docx.oxml import OxmlElement
     run.font.name = font
     rPr = run._element.get_or_add_rPr()
     rFonts = rPr.get_or_add_rFonts()
@@ -127,16 +128,69 @@ def _set_run_rtl(run, font: str):
     rFonts.set(qn("w:eastAsia"), font)
     rFonts.set(qn("w:ascii"), font)
     rFonts.set(qn("w:hAnsi"), font)
+    # mark the run right-to-left so Persian renders/aligns correctly
+    rtl = rPr.find(qn("w:rtl"))
+    if rtl is None:
+        rtl = OxmlElement("w:rtl")
+        rPr.append(rtl)
+    rtl.set(qn("w:val"), "1")
+    cs = rPr.find(qn("w:cs"))
+    if cs is None:
+        rPr.append(OxmlElement("w:cs"))
 
 
-def _set_par_rtl(par):
+def _set_par_rtl(par, align_right=True):
     from docx.oxml.ns import qn
+    from docx.oxml import OxmlElement
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+
     pPr = par._element.get_or_add_pPr()
     bidi = pPr.find(qn("w:bidi"))
     if bidi is None:
-        bidi = pPr.makeelement(qn("w:bidi"), {})
-        pPr.append(bidi)
+        bidi = OxmlElement("w:bidi")
+        # bidi must come before jc in the schema; insert near the front
+        pPr.insert(0, bidi)
     bidi.set(qn("w:val"), "1")
+    if align_right:
+        par.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+
+
+def _set_document_rtl(doc):
+    """Make the whole document right-to-left (section-level bidi)."""
+    from docx.oxml.ns import qn
+    from docx.oxml import OxmlElement
+
+    for section in doc.sections:
+        sectPr = section._sectPr
+        bidi = sectPr.find(qn("w:bidi"))
+        if bidi is None:
+            bidi = OxmlElement("w:bidi")
+            sectPr.insert(0, bidi)
+        bidi.set(qn("w:val"), "1")
+
+
+def _set_style_rtl(doc, font: str):
+    """Set the Normal style to a right-to-left complex-script font."""
+    from docx.shared import Pt
+    from docx.oxml.ns import qn
+    from docx.oxml import OxmlElement
+
+    style = doc.styles["Normal"]
+    style.font.name = font
+    style.font.size = Pt(11)
+    rPr = style.element.get_or_add_rPr()
+    rFonts = rPr.get_or_add_rFonts()
+    rFonts.set(qn("w:cs"), font)
+    rFonts.set(qn("w:eastAsia"), font)
+    rFonts.set(qn("w:ascii"), font)
+    rFonts.set(qn("w:hAnsi"), font)
+    if rPr.find(qn("w:rtl")) is None:
+        rPr.append(OxmlElement("w:rtl"))
+    pPr = style.element.get_or_add_pPr()
+    if pPr.find(qn("w:bidi")) is None:
+        b = OxmlElement("w:bidi")
+        pPr.insert(0, b)
+        b.set(qn("w:val"), "1")
 
 
 def _append_omml(par, omml_xml: str):
@@ -171,6 +225,10 @@ def _add_mixed_paragraph(doc, text: str, omml_by_latex: dict, font: str, size_pt
     return par
 
 
+def _fa_digits(n) -> str:
+    return str(n).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+
+
 def _strip_option_label(s: str) -> str:
     """Drop a leading '۱)' / '(2)' label the model may have kept in an option."""
     return re.sub(r"^\s*[\(\[]?\s*(?:[1-4]|[۱-۴])\s*[\)\]]\s*", "", s or "").strip()
@@ -203,32 +261,30 @@ def build_docx(store: Path, selections: list[dict], out_path: Path,
     omml_by_latex = {l: o for l, o in zip(lats, omml_items) if o}
 
     doc = Document()
-    style = doc.styles["Normal"]
-    style.font.name = font
-    style.font.size = Pt(11)
+    _set_style_rtl(doc, font)
+    _set_document_rtl(doc)
 
     h = doc.add_heading(title, level=1)
+    _set_par_rtl(h)
     for run in h.runs:
         _set_run_rtl(run, font)
-    h.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-    hpar = h._element.get_or_add_pPr()
-    from docx.oxml.ns import qn
-    bidi = hpar.makeelement(qn("w:bidi"), {}); bidi.set(qn("w:val"), "1"); hpar.append(bidi)
 
     for idx, (q, base) in enumerate(questions, start=1):
-        # statement, prefixed by the new number
-        _add_mixed_paragraph(doc, f"{idx}) {q.get('text','')}", omml_by_latex, font, size_pt=11, bold=False)
-        # options
-        for oi, opt in enumerate(q.get("options") or [], start=1):
-            par = _add_mixed_paragraph(doc, f"{oi}) {_strip_option_label(opt)}", omml_by_latex, font, size_pt=10)
-            par.paragraph_format.left_indent = Cm(0.6)
-        # figure
+        # statement, prefixed by the new number (Persian digits)
+        _add_mixed_paragraph(doc, f"{_fa_digits(idx)}) {q.get('text','')}", omml_by_latex, font, size_pt=11, bold=False)
+        # figure (right after the statement, before the options)
         fig = q.get("figure_image")
         if fig and (base / fig).is_file():
             par = doc.add_paragraph()
+            _set_par_rtl(par, align_right=False)
             par.alignment = WD_ALIGN_PARAGRAPH.CENTER
             run = par.add_run()
             run.add_picture(str(base / fig), width=Cm(10))
+        # options, indented from the right (RTL)
+        for oi, opt in enumerate(q.get("options") or [], start=1):
+            par = _add_mixed_paragraph(doc, f"{_fa_digits(oi)}) {_strip_option_label(opt)}", omml_by_latex, font, size_pt=10)
+            par.paragraph_format.right_indent = Cm(0.6)
+            par.paragraph_format.left_indent = Cm(0)
         doc.add_paragraph("")  # spacer
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
