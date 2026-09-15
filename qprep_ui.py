@@ -108,8 +108,12 @@ PAGE = """<!doctype html>
   .cropbox {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; max-width:96vw; max-height:96vh; overflow:auto; }}
   .crophead {{ margin-bottom:8px; color:var(--mut); font-size:13px; }}
   .cropstage {{ position:relative; display:inline-block; cursor:crosshair; line-height:0; }}
+  .cropstageinner {{ position:relative; display:inline-block; }}
   .cropimg {{ max-width:88vw; max-height:78vh; display:block; user-select:none; }}
   .selbox {{ position:absolute; border:2px solid var(--acc); background:rgba(79,140,255,.25); pointer-events:none; }}
+  .figcanvas {{ max-width:88vw; max-height:78vh; display:block; cursor:crosshair; background:#fff; }}
+  .cropfoot {{ margin-top:8px; }}
+  .cropstagemsg {{ color:var(--mut); font-size:12px; }}
 </style>
 <link rel="stylesheet" href="static/katex/katex.min.css">
 </head>
@@ -291,63 +295,131 @@ function startFigureEdit(btn, slug) {{
   const card = btn.closest(".q");
   const page = parseInt(btn.getAttribute("data-page"));
   const number = parseInt(btn.getAttribute("data-number"));
-  const src = btn.getAttribute("data-src");
+  const pageSrc = btn.getAttribute("data-src");
   const ov = document.createElement("div");
   ov.className = "cropov";
   ov.innerHTML =
     '<div class="cropbox">' +
-      '<div class="crophead">روی تصویر صفحه، کادر شکل را بکشید (دقیقاً همان بخشی که باید در آزمون جدید بیاید).' +
-      ' <button class="savefig">ثبت شکل</button> <button class="cancelfig">انصراف</button> <span class="fmsg"></span></div>' +
-      '<div class="cropstage"><img class="cropimg" src="' + src + '"><div class="selbox" style="display:none"></div></div>' +
+      '<div class="crophead"></div>' +
+      '<div class="cropstage"></div>' +
+      '<div class="cropfoot"><button class="savefig"></button> <button class="cancelfig">بستن</button> <span class="fmsg"></span></div>' +
     '</div>';
   document.body.appendChild(ov);
-  const img = ov.querySelector(".cropimg");
-  const sel = ov.querySelector(".selbox");
-  let sx=0, sy=0, dragging=false, rect=null;
+  const head = ov.querySelector(".crophead");
+  const stage = ov.querySelector(".cropstage");
+  const foot = ov.querySelector(".savefig");
+  let cleanup = () => {{}};
 
-  function rel(e, r) {{
-    return [Math.max(0, Math.min(r.width, e.clientX - r.left)),
-            Math.max(0, Math.min(r.height, e.clientY - r.top))];
-  }}
-  function onDown(e) {{
-    const r = img.getBoundingClientRect();
-    [sx, sy] = rel(e, r); dragging = true;
-    sel.style.display = "block";
-    sel.style.left = sx+"px"; sel.style.top = sy+"px"; sel.style.width="0"; sel.style.height="0";
-  }}
-  function onMove(e) {{
-    if (!dragging) return;
-    const r = img.getBoundingClientRect();
-    const [cx, cy] = rel(e, r);
-    const x=Math.min(sx,cx), y=Math.min(sy,cy), w=Math.abs(cx-sx), h=Math.abs(cy-sy);
-    sel.style.left=x+"px"; sel.style.top=y+"px"; sel.style.width=w+"px"; sel.style.height=h+"px";
-    rect = {{x, y, w, h, rw: r.width, rh: r.height}};
-  }}
-  function onUp() {{ dragging = false; }}
-  sel.parentElement.addEventListener("mousedown", onDown);
-  window.addEventListener("mousemove", onMove);
-  window.addEventListener("mouseup", onUp);
+  function close() {{ cleanup(); ov.remove(); }}
+  ov.querySelector(".cancelfig").onclick = close;
 
-  ov.querySelector(".cancelfig").onclick = () => {{
-    window.removeEventListener("mousemove", onMove); window.removeEventListener("mouseup", onUp); ov.remove();
-  }};
-  ov.querySelector(".savefig").onclick = async () => {{
-    if (!rect || rect.w < 5 || rect.h < 5) {{ ov.querySelector(".fmsg").innerHTML = '<span class="err">کادری انتخاب نشده</span>'; return; }}
-    const bbox = [rect.x/rect.rw, rect.y/rect.rh, (rect.x+rect.w)/rect.rw, (rect.y+rect.h)/rect.rh];
-    ov.querySelector(".fmsg").textContent = "در حال ذخیره…";
-    const r = await fetch("api/figure", {{ method:"POST", headers:{{"Content-Type":"application/json"}},
-      body: JSON.stringify({{slug, page, number, bbox}}) }});
-    const j = await r.json();
-    if (!r.ok) {{ ov.querySelector(".fmsg").innerHTML = '<span class="err">' + (j.error||"خطا") + '</span>'; return; }}
-    // refresh the question's figure thumbnail
+  // ---- stage 1: pick the crop box on the full page -------------------------
+  function stageCrop() {{
+    head.textContent = "مرحله ۱: روی تصویر صفحه، کادر شکل را بکشید.";
+    stage.innerHTML = '<span class="cropstageinner"><img class="cropimg" src="' + pageSrc + '" draggable="false"><div class="selbox" style="display:none"></div></span>';
+    foot.textContent = "برش";
+    const img = stage.querySelector(".cropimg");
+    const sel = stage.querySelector(".selbox");
+    let sx=0, sy=0, dragging=false, rect=null;
+    const rel = (e, r) => [Math.max(0, Math.min(r.width, e.clientX - r.left)), Math.max(0, Math.min(r.height, e.clientY - r.top))];
+    function onDown(e) {{
+      const r = img.getBoundingClientRect(); [sx,sy]=rel(e,r); dragging=true;
+      sel.style.display="block"; sel.style.left=sx+"px"; sel.style.top=sy+"px"; sel.style.width="0"; sel.style.height="0";
+    }}
+    function onMove(e) {{
+      if (!dragging) return;
+      const r = img.getBoundingClientRect(); const [cx,cy]=rel(e,r);
+      const x=Math.min(sx,cx), y=Math.min(sy,cy), w=Math.abs(cx-sx), h=Math.abs(cy-sy);
+      sel.style.left=x+"px"; sel.style.top=y+"px"; sel.style.width=w+"px"; sel.style.height=h+"px";
+      rect={{x,y,w,h,rw:r.width,rh:r.height}};
+    }}
+    function onUp() {{ dragging=false; }}
+    img.addEventListener("mousedown", onDown);
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    cleanup = () => {{ window.removeEventListener("mousemove", onMove); window.removeEventListener("mouseup", onUp); }};
+
+    foot.onclick = async () => {{
+      const fmsg = ov.querySelector(".fmsg");
+      if (!rect || rect.w < 5 || rect.h < 5) {{ fmsg.innerHTML = '<span class="err">کادری انتخاب نشده</span>'; return; }}
+      const bbox = [rect.x/rect.rw, rect.y/rect.rh, (rect.x+rect.w)/rect.rw, (rect.y+rect.h)/rect.rh];
+      fmsg.textContent = "در حال برش…";
+      const r = await fetch("api/figure", {{ method:"POST", headers:{{"Content-Type":"application/json"}}, body: JSON.stringify({{slug, page, number, bbox}}) }});
+      const j = await r.json();
+      if (!r.ok) {{ fmsg.innerHTML = '<span class="err">' + (j.error||"خطا") + '</span>'; return; }}
+      fmsg.textContent = "";
+      refreshThumb(card, slug, j.question);
+      stageErase("store/" + slug + "/" + j.question.figure_image + "?t=" + Date.now());
+    }};
+  }}
+
+  // ---- stage 2: erase parts of the cropped figure --------------------------
+  function stageErase(figSrc) {{
+    head.textContent = "مرحله ۲ (اختیاری): با قلم، بخش‌های اضافه را پاک کنید. دکمهٔ «پاک‌کردن» برای شروع از نو.";
+    stage.innerHTML = '<span class="cropstageinner"><canvas class="figcanvas"></canvas></span>';
+    foot.textContent = "ثبت پاک‌کن";
+    cleanup = () => {{}};
+    const canvas = stage.querySelector(".figcanvas");
+    const ctx = canvas.getContext("2d");
+    const img = new Image();
+    const ops = [];
+    let drawing=false, cur=null;
+
+    img.onload = () => {{
+      canvas.width = img.naturalWidth; canvas.height = img.naturalHeight;
+      ctx.drawImage(img, 0, 0);
+    }};
+    img.crossOrigin = "anonymous";
+    img.src = figSrc;
+
+    const pos = (e) => {{
+      const r = canvas.getBoundingClientRect();
+      return [Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)), Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))];
+    }};
+    const radiusFrac = 0.012;
+    function dot(p) {{
+      const r = radiusFrac*canvas.width;
+      ctx.fillStyle = "white";
+      ctx.beginPath(); ctx.arc(p[0]*canvas.width, p[1]*canvas.height, r, 0, 2*Math.PI); ctx.fill();
+    }}
+    function start(e) {{ drawing=true; const p=pos(e); cur={{type:"path", r:radiusFrac, points:[p]}}; dot(p); }}
+    function move(e) {{
+      if (!drawing || !cur) return;
+      const p=pos(e); cur.points.push(p);
+      const r=radiusFrac*canvas.width;
+      ctx.strokeStyle="white"; ctx.lineWidth=2*r; ctx.lineCap="round"; ctx.lineJoin="round";
+      const n=cur.points.length; const a=cur.points[n-2];
+      ctx.beginPath(); ctx.moveTo(a[0]*canvas.width,a[1]*canvas.height); ctx.lineTo(p[0]*canvas.width,p[1]*canvas.height); ctx.stroke();
+      dot(p);
+    }}
+    function end() {{ if (cur && cur.points.length) ops.push(cur); cur=null; drawing=false; }}
+    canvas.addEventListener("mousedown", start);
+    canvas.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", end);
+    cleanup = () => {{ window.removeEventListener("mouseup", end); }};
+
+    foot.onclick = async () => {{
+      const fmsg = ov.querySelector(".fmsg");
+      fmsg.textContent = "در حال ذخیره…";
+      const r = await fetch("api/figure-edit", {{ method:"POST", headers:{{"Content-Type":"application/json"}},
+        body: JSON.stringify({{slug, page, number, ops, reset_base:false}}) }});
+      const j = await r.json();
+      if (!r.ok) {{ fmsg.innerHTML = '<span class="err">' + (j.error||"خطا") + '</span>'; return; }}
+      refreshThumb(card, slug, j.question);
+      fmsg.innerHTML = '<span style="color:var(--ok)">ذخیره شد</span>';
+    }};
+  }}
+
+  function refreshThumb(card, slug, q) {{
     const im = card.querySelector("img.thumb");
     const bust = "?t=" + Date.now();
-    if (im) {{ im.src = j.question.figure_image ? ("store/" + slug + "/" + j.question.figure_image + bust) : im.src; }}
+    if (im && q.figure_image) im.src = "store/" + slug + "/" + q.figure_image + bust;
     if (!card.querySelector(".figedited")) {{
       card.querySelector(".qhead").insertAdjacentHTML("beforeend", ' <span class="edited figedited">✔ شکل ویرایش‌شده</span>');
     }}
-    window.removeEventListener("mousemove", onMove); window.removeEventListener("mouseup", onUp); ov.remove();
-  }};
+  }}
+
+  stageCrop();
 }}
 
 function showLightbox(src) {{
@@ -473,6 +545,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/figure":
             self._handle_figure()
             return
+        if u.path == "/api/figure-edit":
+            self._handle_figure_pixels()
+            return
         if u.path != "/api/upload":
             self._json({"error": "not found"}, 404)
             return
@@ -562,9 +637,31 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json({"ok": True, "question": q})
 
-    def _handle_delete(self):
+    def _handle_figure_pixels(self):
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._json({"error": "invalid json"}, 400)
+            return
+        slug = str(payload.get("slug", ""))
+        try:
+            page = int(payload.get("page"))
+            number = int(payload.get("number"))
+        except (TypeError, ValueError):
+            self._json({"error": "page/number required"}, 400)
+            return
+        try:
+            q = qprep.edit_figure_pixels(STORE, slug, page, number,
+                                         ops=payload.get("ops") or [],
+                                         reset_base=bool(payload.get("reset_base")))
+        except qprep.QPrepError as e:
+            self._json({"error": str(e)}, 400)
+            return
+        self._json({"ok": True, "question": q})
+
+    def _handle_delete(self):
         try:
             payload = json.loads(raw.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):

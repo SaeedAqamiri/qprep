@@ -392,13 +392,19 @@ def cross_check(rec: dict, layer: dict) -> list[str]:
 # per-page extraction
 # ---------------------------------------------------------------------------
 
-PAGE_PROMPT = """این صفحه یک آزمون است. همهٔ سوال‌های آن را استخراج کن، فقط JSON:
-{"questions":[{"number":N,"text":"صورت کامل سوال","options":["گزینه۱","گزینه۲","گزینه۳","گزینه۴"],"has_figure":true,"question_bbox":[x0,y0,x1,y1],"figure_bbox":[x0,y0,x1,y1]}]}
+PAGE_PROMPT = """این تصویر یک صفحه از یک آزمون فارسی است. همهٔ سوال‌های آن را استخراج کن، فقط JSON:
+{"questions":[{"number":101,"text":"صورت کامل سوال","options":["گزینه۱","گزینه۲","گزینه۳","گزینه۴"],"has_figure":true,"question_bbox":[0.05,0.10,0.95,0.30],"figure_bbox":[0.10,0.15,0.40,0.28]}]}
+
 قواعد:
-- تمام سوال‌ها به ترتیب شماره.
-- همهٔ فرمول‌ها و نمادهای ریاضی/شیمی را با LaTeX بنویس و داخل $...$ بگذار. مثال‌ها: $y=3-2f(-2x)$ ، $\\frac{8}{5}$ ، $KMnO_4 \\xrightarrow{\\Delta} K_2MnO_4 + MnO_2 + O_2$ ، $\\int_0^1 x^2\\,dx$ ، $g\\cdot mol^{-1}$.
-- در JSON، هر بک‌اسلش LaTeX را دوبار بنویس (مثلاً \\\\frac و \\\\int) تا JSON معتبر بماند. متن فارسی بیرون از $...$ بماند.
-- bbox نرمال‌شده 0..1 (x از چپ، y از بالا)؛ question_bbox کل سوال و figure_bbox فقط شکل، و اگر شکل نیست null؛ صفحهٔ بدون سوال {"questions":[]}.
+۱) شمارهٔ سوال را دقیقاً همان‌طور که چاپ شده بخوان:
+   - «۱۰-۱» یعنی سوال ۱۰۱ ، «۱۰-۲» یعنی ۱۰۲ ، «۲-۵» یعنی ۲۰۵. شماره را همیشه به صورت عدد کامل ساده بنویس (۱۰۱ نه ۱ و نه "10-1").
+   - ترتیب صعودی.
+۲) همهٔ فرمول‌های ریاضی و شیمی را با LaTeX و داخل $...$ بنویس (مثل $y=3-2f(-2x)$ ، $\\frac{8}{5}$ ، $KMnO_4 \\xrightarrow{\\Delta} K_2MnO_4+O_2$ ، $\\int_0^1 x^2\\,dx$ ، $g\\cdot mol^{-1}$). در JSON هر بک‌اسلش را دوبار بنویس ($\\\\frac$). متن فارسی بیرون از $...$ بماند.
+۳) مختصات bbox را همیشه نرمال‌شده بین ۰ و ۱ بده (۰=چپ/بالا، ۱=راست/پایین). هرگز مختصات پیکسلی نده. مثال درست: [0.1, 0.2, 0.5, 0.4].
+۴) اگر سوالی شکل/نمودار دارد، حتماً has_figure را true بگذار و figure_bbox دقیقاً دور همان شکل باشد (شامل شکل و محورها، بدون متن سوال). اگر شکل ندارد، has_figure=false و figure_bbox=null.
+۵) question_bbox دور کل سوال (شماره + صورت + گزینه‌ها + شکل).
+۶) صفحهٔ بدون سوال: {"questions":[]}.
+
 بدون توضیح، بدون فرایند فکر، فقط JSON."""
 
 
@@ -501,8 +507,27 @@ def parse_json_reply(reply: str) -> dict:
 
 
 
+def parse_question_number(raw) -> int | None:
+    """Parse a question number that may be printed as '۱۰-۱' (=101) or '10-2'.
+
+    A dash between digits means the parts concatenate (chapter-ish numbering),
+    not subtraction.
+    """
+    s = to_ascii_digits(str(raw)).strip()
+    if not s:
+        return None
+    m = re.fullmatch(r"(\d+)\s*[-–]\s*(\d+)", s)
+    if m:
+        return int(m.group(1) + m.group(2))
+    m = re.search(r"\d+", s)
+    return int(m.group()) if m else None
+
+
 def normalize_bbox(bbox, w: int, h: int, pad_frac: float = 0.02) -> tuple[int, int, int, int] | None:
-    """Normalized (0..1) bbox -> pixel box with a little padding, clamped."""
+    """Normalized (0..1) bbox -> pixel box with a little padding, clamped.
+
+    If the model returned pixel coordinates by mistake, detect and convert them.
+    """
     if not bbox or len(bbox) != 4:
         return None
     try:
@@ -511,11 +536,18 @@ def normalize_bbox(bbox, w: int, h: int, pad_frac: float = 0.02) -> tuple[int, i
         return None
     if x1 <= x0 or y1 <= y0:
         return None
+    # pixel-like: any value exceeds 1 (allow small overshoot for rounding)
+    if max(abs(x0), abs(y0), abs(x1), abs(y1)) > 1.5:
+        if x1 > w or y1 > h or max(x1, y1) > 2.0 * max(w, h):
+            return None
+        x0, y0, x1, y1 = x0 / w, y0 / h, x1 / w, y1 / h
     pad = pad_frac
     x0 = max(0.0, x0 - pad)
     y0 = max(0.0, y0 - pad)
     x1 = min(1.0, x1 + pad)
     y1 = min(1.0, y1 + pad)
+    if x1 <= x0 or y1 <= y0:
+        return None
     return (int(x0 * w), int(y0 * h), int(x1 * w), int(y1 * h))
 
 
@@ -541,9 +573,15 @@ def extract_page(page_img: Path, model: str, raw_dir: Path) -> list[dict]:
     for q in questions:
         if not isinstance(q, dict) or "number" not in q:
             continue
-        try:
-            num = int(str(q["number"]).translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")))
-        except ValueError:
+        text = str(q.get("text", "")).strip()
+        # Prefer a numbering printed at the start of the statement, which is more
+        # reliable than the model's own "number" field for chapter-style ids
+        # (e.g. text begins "۱۰-۳ ..." => 103, even if the model wrote 3).
+        prefix = re.match(r"^\s*[(\[]?\s*(\d{1,3}\s*[-–]\s*\d{1,3})\s*[)\]]?\s+", text)
+        num = parse_question_number(prefix.group(1)) if prefix else None
+        if num is None:
+            num = parse_question_number(q["number"])
+        if num is None:
             continue
         rec = {
             "number": num,
@@ -797,6 +835,86 @@ def recrop_figure(store: Path, slug: str, page: int, number: int,
     q["figure_edited"] = True
     q["edited"] = True
 
+    import datetime
+
+    q["edited_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+    q.pop("suspect", None)
+    q.pop("warnings", None)
+    meta["suspect_count"] = sum(1 for r in meta.get("questions", []) if r.get("suspect"))
+    meta["edited_count"] = sum(1 for r in meta.get("questions", []) if r.get("edited"))
+    (store / slug / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    _update_index(store, meta)
+    return q
+
+
+def _load_question_for_edit(store: Path, slug: str, page: int, number: int):
+    meta = load_meta(store, slug)
+    q = find_question(meta, page, number)
+    if q is None:
+        raise QPrepError(f"question {number} on page {page} not found in {slug}")
+    return meta, q
+
+
+def edit_figure_pixels(store: Path, slug: str, page: int, number: int,
+                       ops: list[dict], reset_base: bool = False) -> dict:
+    """Apply white-out edits to a question's figure image.
+
+    ``ops`` is a list of shapes in normalized (0..1) coordinates of the *current*
+    figure image: ``{"type":"rect","x0","y0","x1","y1"}`` or
+    ``{"type":"path","r": radius_frac, "points":[[x,y],...]}``. Everything is
+    painted white. ``reset_base`` re-crops the figure from the page first.
+    """
+    from PIL import Image, ImageDraw
+
+    meta, q = _load_question_for_edit(store, slug, page, number)
+
+    name = q.get("figure_image")
+    fig_path = store / slug / name if name else None
+
+    if reset_base or not fig_path or not fig_path.is_file():
+        # rebuild from the page using the stored bbox
+        bbox = q.get("figure_bbox")
+        if not bbox:
+            raise QPrepError("no figure bbox to rebuild from")
+        page_path = store / slug / (q.get("page_image") or f"pages/page-{page:04d}.jpg")
+        if not page_path.is_file():
+            raise QPrepError("page image missing")
+        with Image.open(page_path) as im:
+            W, H = im.size
+            x0, y0, x1, y1 = (float(v) for v in bbox)
+            fig = im.crop((int(x0 * W), int(y0 * H), int(x1 * W), int(y1 * H))).convert("RGB")
+        name = name or f"figures/q{number:03d}_p{page:04d}.jpg"
+        fig_path = store / slug / name
+    else:
+        fig = Image.open(fig_path).convert("RGB")
+
+    d = ImageDraw.Draw(fig)
+    fw, fh = fig.size
+    for op in ops or []:
+        kind = op.get("type")
+        if kind == "rect":
+            try:
+                x0, y0, x1, y1 = (float(op[k]) for k in ("x0", "y0", "x1", "y1"))
+            except (KeyError, TypeError, ValueError):
+                continue
+            box = (int(x0 * fw), int(y0 * fh), int(x1 * fw), int(y1 * fh))
+            if box[2] > box[0] and box[3] > box[1]:
+                d.rectangle(box, fill="white")
+        elif kind == "path":
+            pts = [(int(px * fw), int(py * fh)) for px, py in op.get("points", [])]
+            r = max(2, int(float(op.get("r", 0.01)) * fw))
+            for (cx, cy) in pts:
+                d.ellipse((cx - r, cy - r, cx + r, cy + r), fill="white")
+            if len(pts) > 1:
+                d.line(pts, fill="white", width=2 * r, joint="curve")
+
+    fig_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.save(fig_path, quality=92)
+
+    q["figure_image"] = name
+    q["has_figure"] = True
+    q["figure_edited"] = True
+    q["edited"] = True
     import datetime
 
     q["edited_at"] = datetime.datetime.now().isoformat(timespec="seconds")
