@@ -290,11 +290,19 @@ async function loadExams() {{
       (e.edited_count ? ' / <span style="color:var(--ok)">' + e.edited_count + ' ویرایش‌شده</span>' : '') + '</span> ' +
       '<a class="img" href="#" data-slug="' + e.slug + '">نمایش سوال‌ها</a> ' +
       '<a class="img del" href="#" data-slug="' + e.slug + '" style="color:var(--err)">حذف</a><div class="qlist"></div>';
-    div.querySelector("a:not(.del)").onclick = async ev => {{
+    const viewLink = div.querySelector("a:not(.del)");
+    viewLink.onclick = async ev => {{
       ev.preventDefault();
-      const m = await (await fetch("api/exam?slug=" + e.slug)).json();
       const ql = div.querySelector(".qlist");
-      ql.innerHTML = m.questions.map(q => {{
+      if (ql.dataset.open) {{
+        ql.style.display = "none";
+        delete ql.dataset.open;
+        viewLink.textContent = "نمایش سوال‌ها";
+        return;
+      }}
+      if (!ql.dataset.loaded) {{
+        const m = await (await fetch("api/exam?slug=" + e.slug)).json();
+        ql.innerHTML = m.questions.map(q => {{
         const opts = (q.options || []).map((o,i) => '(' + (i+1) + ') ' + o).join('  ');
         const fig = q.figure_image ? '<img class="thumb" src="' + m.base + '/' + q.figure_image + '" data-full="' + m.base + '/' + q.figure_image + '">' : '';
         const full = q.question_image ? '<a class="img" href="#" data-full="' + m.base + '/' + q.question_image + '">تصویر کامل سوال</a>' : '';
@@ -322,6 +330,11 @@ async function loadExams() {{
       ql.querySelectorAll('.figbtn').forEach(btn => {{
         btn.onclick = () => startFigureEdit(btn, e.slug, btn.getAttribute("data-mode"), btn.getAttribute("data-src"));
       }});
+        ql.dataset.loaded = "1";
+      }}
+      ql.style.display = "";
+      ql.dataset.open = "1";
+      viewLink.textContent = "بستن";
     }};
     div.querySelector("a.del").onclick = async ev => {{
       ev.preventDefault();
@@ -640,21 +653,34 @@ async function loadSheets() {{
       (e.edited_count ? ' / <span style="color:var(--ok)">' + e.edited_count + ' ویرایش‌شده</span>' : '') + '</span> ' +
       '<a class="img" href="#" data-slug="' + e.slug + '">نمایش پاسخ‌ها</a> ' +
       '<a class="img del" href="#" data-slug="' + e.slug + '" style="color:var(--err)">حذف</a><div class="qlist"></div>';
-    div.querySelector("a:not(.del)").onclick = async ev => {{
+    const viewLink = div.querySelector("a:not(.del)");
+    viewLink.onclick = async ev => {{
       ev.preventDefault();
-      const m = await (await fetch("api/exam?slug=" + e.slug)).json();
       const ql = div.querySelector(".qlist");
-      ql.innerHTML = m.questions.map(q => ansCard(m, q)).join('');
-      renderMath(ql);
-      ql.querySelectorAll('[data-full]').forEach(el => {{
-        el.onclick = ev => {{ ev.preventDefault(); showLightbox(el.getAttribute('data-full')); }};
-      }});
-      ql.querySelectorAll('.editbtn').forEach(btn => {{
-        btn.onclick = () => startAnsEdit(btn, e.slug);
-      }});
-      ql.querySelectorAll('.figbtn').forEach(btn => {{
-        btn.onclick = () => startFigureEdit(btn, e.slug, btn.getAttribute("data-mode"), btn.getAttribute("data-src"));
-      }});
+      if (ql.dataset.open) {{
+        ql.style.display = "none";
+        delete ql.dataset.open;
+        viewLink.textContent = "نمایش پاسخ‌ها";
+        return;
+      }}
+      if (!ql.dataset.loaded) {{
+        const m = await (await fetch("api/exam?slug=" + e.slug)).json();
+        ql.innerHTML = m.questions.map(q => ansCard(m, q)).join('');
+        renderMath(ql);
+        ql.querySelectorAll('[data-full]').forEach(el => {{
+          el.onclick = ev => {{ ev.preventDefault(); showLightbox(el.getAttribute('data-full')); }};
+        }});
+        ql.querySelectorAll('.editbtn').forEach(btn => {{
+          btn.onclick = () => startAnsEdit(btn, e.slug);
+        }});
+        ql.querySelectorAll('.figbtn').forEach(btn => {{
+          btn.onclick = () => startFigureEdit(btn, e.slug, btn.getAttribute("data-mode"), btn.getAttribute("data-src"));
+        }});
+        ql.dataset.loaded = "1";
+      }}
+      ql.style.display = "";
+      ql.dataset.open = "1";
+      viewLink.textContent = "بستن";
     }};
     div.querySelector("a.del").onclick = async ev => {{
       ev.preventDefault();
