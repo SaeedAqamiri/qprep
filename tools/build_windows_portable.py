@@ -26,7 +26,7 @@ ROOT = HERE.parent
 
 PY_VER = "3.14.0"
 NODE_VER = "22.21.1"
-WHEEL_PKGS = ["pillow", "pymupdf"]
+WHEEL_PKGS = ["pillow", "pymupdf", "python-docx"]
 WHEEL_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple"
 
 PY_URLS = [
