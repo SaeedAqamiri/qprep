@@ -28,7 +28,8 @@ model calls at all.
 - `pillow` (with `raqm` for correct Persian shaping)
 - poppler-utils: `pdftoppm`, `pdftotext`
 - A vision model on an OpenAI-compatible endpoint. The provider/API key is read
-  from `~/api.txt` (an `avalai` block with `apikey` and `baseURL`) or from the
+  from `api.txt` next to the sources (handy for the portable Windows build) or
+  from `~/api.txt` (an `avalai` block with `apikey` and `baseURL`), or from the
   `OPENAI_API_KEY` / `OPENAI_BASE_URL` environment variables.
 
 ## Usage

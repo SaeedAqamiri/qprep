@@ -49,6 +49,7 @@ REQUEST_TIMEOUT = int(os.environ.get("QPREP_TIMEOUT", "120"))
 MAX_ATTEMPTS = int(os.environ.get("QPREP_ATTEMPTS", "2"))
 DEFAULT_CONCURRENCY = int(os.environ.get("QPREP_CONCURRENCY", "4"))
 API_TXT = Path.home() / "api.txt"
+LOCAL_API_TXT = Path(__file__).resolve().parent / "api.txt"  # e.g. next to start.bat
 AVALAI_BASE_URL = "https://api.avalai.ir/v1"
 
 # ---------------------------------------------------------------------------
@@ -58,6 +59,17 @@ AVALAI_BASE_URL = "https://api.avalai.ir/v1"
 
 class QPrepError(RuntimeError):
     pass
+
+
+def _read_api_txt() -> str:
+    """Content of the first existing api.txt: next to the sources, then home."""
+    for path in (LOCAL_API_TXT, API_TXT):
+        try:
+            if path.is_file():
+                return path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+    return ""
 
 
 def _avalai_block(content: str) -> str:
@@ -74,16 +86,14 @@ def _avalai_block(content: str) -> str:
 
 
 def load_avalai_config() -> tuple[str | None, str | None]:
-    """Parse ~/api.txt and return (api_key, base_url) for the avalai provider.
+    """Parse api.txt (next to the sources first, then ~/api.txt) and return
+    (api_key, base_url) for the avalai provider.
 
     Takes the FIRST apikey/baseURL of the avalai block (nested blocks such as
     `zai` must not override them) and refuses to return a non-avalai base.
     """
-    if not API_TXT.is_file():
-        return None, None
-    try:
-        content = API_TXT.read_text(encoding="utf-8")
-    except OSError:
+    content = _read_api_txt()
+    if not content:
         return None, None
     block = _avalai_block(content)
     api_key = base = None
@@ -104,11 +114,8 @@ def load_avalai_config() -> tuple[str | None, str | None]:
 
 def list_vlm_models() -> list[str]:
     """Return vision-model ids listed under VLM_Models of the avalai block."""
-    if not API_TXT.is_file():
-        return []
-    try:
-        content = API_TXT.read_text(encoding="utf-8")
-    except OSError:
+    content = _read_api_txt()
+    if not content:
         return []
     m = re.search(r'"?VLM_Models"?\s*:\s*\{(.*)', _avalai_block(content), re.S)
     if not m:
@@ -127,7 +134,7 @@ def _api_key_base() -> tuple[str, str]:
     if "avalai" not in base:
         base = AVALAI_BASE_URL
     if not api_key:
-        raise QPrepError("no API key: add an avalai block to ~/api.txt or set OPENAI_API_KEY")
+        raise QPrepError("no API key: put api.txt (avalai block) next to qprep.py or in ~, or set OPENAI_API_KEY")
     return api_key, base
 
 
