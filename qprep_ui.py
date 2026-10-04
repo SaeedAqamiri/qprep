@@ -44,10 +44,12 @@ def _progress(job_id: str):
     return report
 
 
-def run_job(job_id: str, pdf: Path, model: str, force: bool, concurrency: int):
+def run_job(job_id: str, pdf: Path, model: str, force: bool, concurrency: int,
+            kind: str = "exam", page_range: tuple[int, int] | None = None):
     try:
         meta = qprep.preprocess(pdf, STORE, model=model, force=force,
-                                concurrency=concurrency, progress=_progress(job_id))
+                                concurrency=concurrency, progress=_progress(job_id),
+                                kind=kind, page_range=page_range)
         with LOCK:
             JOBS[job_id].update(status="done", slug=meta["slug"], count=meta["count"],
                                 suspect=meta.get("suspect_count", 0))
@@ -128,6 +130,13 @@ PAGE = """<!doctype html>
   .qsel .qmeta {{ color:var(--mut); font-size:12px; }}
   .qsel img {{ max-height:70px; border:1px solid var(--line); border-radius:6px; display:block; margin-top:4px; }}
   .buildbar {{ position:sticky; bottom:0; background:var(--card); border-top:1px solid var(--line); padding:10px; display:flex; gap:10px; align-items:center; }}
+  .badge {{ background:#1f3a2a; color:#7ee2a8; border:1px solid #2a5a3e; border-radius:6px; font-size:12px; font-weight:600; padding:2px 10px; }}
+  .badge.off {{ background:#3a2f1f; color:#e2c87e; border-color:#5a4a2a; }}
+  .ans .opts {{ margin-top:4px; }}
+  .ans .opt {{ display:inline-block; border:1px solid var(--line); border-radius:6px; padding:1px 10px; margin:2px 4px 2px 0; font-size:13px; color:var(--mut); }}
+  .ans .opt.good {{ background:#1f3a2a; color:#7ee2a8; border-color:#2a5a3e; font-weight:600; }}
+  .ans .exp {{ margin-top:6px; border-right:3px solid var(--acc); padding-right:10px; color:var(--fg); }}
+  .ans .exp .katex {{ direction:ltr; unicode-bidi:isolate; }}
 </style>
 <link rel="stylesheet" href="static/katex/katex.min.css">
 </head>
@@ -139,6 +148,7 @@ PAGE = """<!doctype html>
   <div class="tabs">
     <button class="tab active" data-tab="prep">پیش‌پردازش</button>
     <button class="tab" data-tab="build">آزمون‌ساز</button>
+    <button class="tab" data-tab="ans">پاسخ‌نامه</button>
   </div>
 
   <div id="tab-prep" class="tabpage active">
@@ -152,6 +162,12 @@ PAGE = """<!doctype html>
       </label>
       <label class="row" style="color:var(--mut); gap:6px">موازی
         <input id="concurrency" type="number" min="1" max="16" value="{concurrency}" style="width:64px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
+      </label>
+      <label class="row" style="color:var(--mut); gap:6px">از صفحه
+        <input id="fromP" type="number" min="1" placeholder="اول" style="width:70px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
+      </label>
+      <label class="row" style="color:var(--mut); gap:6px">تا صفحه
+        <input id="toP" type="number" min="1" placeholder="آخر" style="width:70px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
       </label>
       <label class="row" style="color:var(--mut); gap:6px">
         <input type="checkbox" id="force"> دوباره پردازش
@@ -184,6 +200,39 @@ PAGE = """<!doctype html>
       <button id="buildDocx">ساخت فایل Word</button>
     </div>
   </div><!-- /tab-build -->
+
+  <div id="tab-ans" class="tabpage">
+  <div class="card">
+    <form id="formA" class="row">
+      <input type="file" id="pdfA" accept="application/pdf" required>
+      <label class="row" style="color:var(--mut); gap:6px">مدل
+        <select id="modelA" style="background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
+          {ans_options}
+        </select>
+      </label>
+      <label class="row" style="color:var(--mut); gap:6px">موازی
+        <input id="concurrencyA" type="number" min="1" max="16" value="{concurrency}" style="width:64px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
+      </label>
+      <label class="row" style="color:var(--mut); gap:6px">از صفحه
+        <input id="fromA" type="number" min="1" placeholder="اول" style="width:70px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
+      </label>
+      <label class="row" style="color:var(--mut); gap:6px">تا صفحه
+        <input id="toA" type="number" min="1" placeholder="آخر" style="width:70px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
+      </label>
+      <label class="row" style="color:var(--mut); gap:6px">
+        <input type="checkbox" id="forceA"> دوباره پردازش
+      </label>
+      <button type="submit" id="goA">پردازش</button>
+    </form>
+    <div class="bar"><i id="fillA"></i></div>
+    <div class="status" id="statusA">آماده. PDF پاسخ‌نامه را بده؛ گزینهٔ صحیح، تشریحی و شکل‌ها استخراج می‌شود.</div>
+  </div>
+
+  <div class="card">
+    <b>پاسخ‌نامه‌های ذخیره‌شده</b>
+    <div id="sheets">…</div>
+  </div>
+  </div><!-- /tab-ans -->
 </div>
 
 <script src="static/katex/katex.min.js"></script>
@@ -202,6 +251,8 @@ $("form").addEventListener("submit", async ev => {{
   fd.append("model", $("model").value);
   fd.append("concurrency", $("concurrency").value || "1");
   fd.append("force", $("force").checked ? "1" : "0");
+  if ($("fromP").value) fd.append("from", $("fromP").value);
+  if ($("toP").value) fd.append("to", $("toP").value);
   $("status").textContent = "آپلود…";
   const r = await fetch("api/upload", {{ method: "POST", body: fd }});
   if (!r.ok) {{ $("status").innerHTML = '<span class="err">خطای آپلود</span>'; $("go").disabled = false; return; }}
@@ -226,8 +277,8 @@ async function poll(job) {{
 }}
 
 async function loadExams() {{
-  const r = await fetch("api/exams");
-  const exams = await r.json();
+  const all = await (await fetch("api/exams")).json();
+  const exams = all.filter(e => e.kind !== "answers");
   const box = $("exams");
   if (!exams.length) {{ box.textContent = "(هنوز چیزی ذخیره نشده)"; return; }}
   box.innerHTML = "";
@@ -484,21 +535,11 @@ function renderMath(el) {{
     errorColor: "#e5534b"
   }});
 }}
-// ---- tabs ----
-document.querySelectorAll(".tab").forEach(t => {{
-  t.onclick = () => {{
-    document.querySelectorAll(".tab").forEach(x => x.classList.toggle("active", x === t));
-    document.querySelectorAll(".tabpage").forEach(p => p.classList.remove("active"));
-    document.getElementById("tab-" + t.getAttribute("data-tab")).classList.add("active");
-    if (t.getAttribute("data-tab") === "build") loadBuildExams();
-  }};
-}});
-
 // ---- exam builder ----
 let BUILD_EXAMS = [];
 async function loadBuildExams() {{
-  const r = await fetch("api/exams");
-  BUILD_EXAMS = await r.json();
+  const all = await (await fetch("api/exams")).json();
+  BUILD_EXAMS = all.filter(e => e.kind !== "answers");
   const box = $("buildExams");
   if (!BUILD_EXAMS.length) {{ box.textContent = "(هنوز آزمونی پردازش نشده)"; return; }}
   box.innerHTML = BUILD_EXAMS.map(e =>
@@ -549,6 +590,184 @@ $("buildDocx").onclick = async () => {{
   $("buildStatus").innerHTML = '<a class="img" href="' + j.url + '" download>دانلود فایل Word</a>';
   window.location = j.url;
 }};
+// ---- answer sheets (پاسخ‌نامه) ----
+$("formA").addEventListener("submit", async ev => {{
+  ev.preventDefault();
+  const f = $("pdfA").files[0];
+  if (!f) return;
+  $("goA").disabled = true;
+  const fd = new FormData();
+  fd.append("pdf", f);
+  fd.append("model", $("modelA").value);
+  fd.append("concurrency", $("concurrencyA").value || "1");
+  fd.append("force", $("forceA").checked ? "1" : "0");
+  fd.append("kind", "answers");
+  if ($("fromA").value) fd.append("from", $("fromA").value);
+  if ($("toA").value) fd.append("to", $("toA").value);
+  $("statusA").textContent = "آپلود…";
+  const r = await fetch("api/upload", {{ method: "POST", body: fd }});
+  if (!r.ok) {{ $("statusA").innerHTML = '<span class="err">خطای آپلود</span>'; $("goA").disabled = false; return; }}
+  const {{ job }} = await r.json();
+  pollA(job);
+}});
+
+async function pollA(job) {{
+  const r = await fetch("api/progress?job=" + job);
+  const j = await r.json();
+  $("statusA").textContent = j.message || j.stage || "…";
+  const pct = j.total ? Math.round(100 * j.done / j.total) : (j.status === "done" ? 100 : 5);
+  $("fillA").style.width = pct + "%";
+  if (j.status === "done" || j.status === "error") {{
+    $("goA").disabled = false;
+    if (j.status === "done") $("statusA").innerHTML = '<span style="color:var(--ok)">تمام شد: ' + j.count + ' پاسخ ذخیره شد</span>';
+    else $("statusA").innerHTML = '<span class="err">' + (j.error || "خطا") + '</span>';
+    loadSheets();
+    return;
+  }}
+  setTimeout(() => pollA(job), 700);
+}}
+
+async function loadSheets() {{
+  const exams = await (await fetch("api/exams")).json();
+  const sheets = exams.filter(e => e.kind === "answers");
+  const box = $("sheets");
+  if (!sheets.length) {{ box.textContent = "(هنوز پاسخ‌نامه‌ای ذخیره نشده)"; return; }}
+  box.innerHTML = "";
+  for (const e of sheets) {{
+    const div = document.createElement("div");
+    div.className = "exam";
+    div.innerHTML = '<b>' + e.file + '</b> <span class="meta">— ' + e.count + ' پاسخ / ' + e.page_count + ' صفحه' +
+      (e.edited_count ? ' / <span style="color:var(--ok)">' + e.edited_count + ' ویرایش‌شده</span>' : '') + '</span> ' +
+      '<a class="img" href="#" data-slug="' + e.slug + '">نمایش پاسخ‌ها</a> ' +
+      '<a class="img del" href="#" data-slug="' + e.slug + '" style="color:var(--err)">حذف</a><div class="qlist"></div>';
+    div.querySelector("a:not(.del)").onclick = async ev => {{
+      ev.preventDefault();
+      const m = await (await fetch("api/exam?slug=" + e.slug)).json();
+      const ql = div.querySelector(".qlist");
+      ql.innerHTML = m.questions.map(q => ansCard(m, q)).join('');
+      renderMath(ql);
+      ql.querySelectorAll('[data-full]').forEach(el => {{
+        el.onclick = ev => {{ ev.preventDefault(); showLightbox(el.getAttribute('data-full')); }};
+      }});
+      ql.querySelectorAll('.editbtn').forEach(btn => {{
+        btn.onclick = () => startAnsEdit(btn, e.slug);
+      }});
+      ql.querySelectorAll('.figbtn').forEach(btn => {{
+        btn.onclick = () => startFigureEdit(btn, e.slug, btn.getAttribute("data-mode"), btn.getAttribute("data-src"));
+      }});
+    }};
+    div.querySelector("a.del").onclick = async ev => {{
+      ev.preventDefault();
+      if (!confirm("این پاسخ‌نامه و همه تصاویرش حذف شوند؟")) return;
+      const r = await fetch("api/delete", {{ method:"POST", headers:{{"Content-Type":"application/json"}}, body: JSON.stringify({{slug: e.slug}}) }});
+      if (r.ok) {{ div.remove(); }}
+      else {{ alert("خطا در حذف"); }}
+    }};
+    box.appendChild(div);
+  }}
+}}
+
+function ansCard(m, q) {{
+  const hasOpts = (q.options || []).length > 0;
+  const opts = hasOpts ? (q.options || []).map((o,i) =>
+    '<span class="opt' + (q.correct === i+1 ? ' good' : '') + '">(' + (i+1) + ') ' + esc(o) + '</span>').join('') : '';
+  const corr = q.correct ? '<span class="badge">گزینهٔ صحیح: ' + q.correct + '</span>'
+                         : '<span class="badge off">گزینهٔ صحیح نامشخص</span>';
+  const stmt = q.text ? '<div class="qtext">' + esc(q.text) + '</div>'
+                      : '<div class="qtext" style="color:var(--mut)">(صورت سوال در پاسخ‌نامه چاپ نشده)</div>';
+  const optsHtml = hasOpts ? '<div class="opts">' + opts + '</div>' : '';
+  const exp = q.explanation ? '<div class="exp">' + esc(q.explanation) + '</div>' : '';
+  const fig = q.figure_image ? '<img class="thumb" src="' + m.base + '/' + q.figure_image + '" data-full="' + m.base + '/' + q.figure_image + '">' : '';
+  const full = q.question_image ? '<a class="img" href="#" data-full="' + m.base + '/' + q.question_image + '">تصویر کل بلوک</a>' : '';
+  const pagefull = q.page_image ? ' <a class="img" href="#" data-full="' + m.base + '/' + q.page_image + '">تصویر صفحه</a>' : '';
+  const edited = q.edited ? ' <span class="edited">✔ ویرایش‌شده</span>' : '';
+  const btn = '<button class="editbtn" data-page="' + q.page + '" data-number="' + q.number + '">ویرایش</button>';
+  const figbtn = q.figure_image ? '<button class="figbtn" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + m.base + '/' + q.figure_image + '" data-mode="fig">ویرایش شکل</button>' : '';
+  const pagebtn = q.has_figure ? '<button class="figbtn" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + m.base + '/' + q.page_image + '" data-mode="page">از روی صفحه</button>' : '';
+  const raw = encodeURIComponent(JSON.stringify({{text: q.text || "", options: q.options || [], explanation: q.explanation || "", correct: q.correct || null}}));
+  return '<div class="q ans" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + raw + '">' +
+    '<div class="qhead"><span class="num">پاسخ ' + q.number + '</span> (صفحه ' + (q.page+1) + ') ' + corr + edited + btn + figbtn + pagebtn + '</div>' +
+    stmt + optsHtml + exp + fig + full + pagefull + '</div>';
+}}
+
+function startAnsEdit(btn, slug) {{
+  const card = btn.closest(".q");
+  if (card.querySelector(".editform")) return;
+  const page = parseInt(btn.getAttribute("data-page"));
+  const number = parseInt(btn.getAttribute("data-number"));
+  let srcobj = {{}};
+  try {{ srcobj = JSON.parse(decodeURIComponent(card.getAttribute("data-src") || "%7B%7D")); }} catch (e) {{}}
+  const text = srcobj.text || "";
+  const opts = (srcobj.options || []).slice();
+  while (opts.length < 4) opts.push("");
+  const correct = srcobj.correct || "";
+  const expl = srcobj.explanation || "";
+  const form = document.createElement("div");
+  form.className = "editform";
+  form.innerHTML =
+    '<label>گزینهٔ صحیح<br><select class="ecorrect" style="background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">' +
+    '<option value="">—</option>' +
+    [1,2,3,4].map(n => '<option value="' + n + '"' + (String(correct) === String(n) ? ' selected' : '') + '>' + n + '</option>').join('') +
+    '</select></label>' +
+    '<label>صورت سوال (فرمول‌ها را با LaTeX بنویسید، مثال: $\\\\int_0^1 x^2\\\\,dx$)<br><textarea class="etext" rows="3" dir="ltr">' + esc(text) + '</textarea></label>' +
+    opts.map((o,i) => '<label>گزینه ' + (i+1) + '<br><input class="eopt" dir="ltr" value="' + esc(o) + '"></label>').join('') +
+    '<label>تشریحی (فرمول‌ها را با LaTeX بنویسید)<br><textarea class="eexp" rows="6" dir="ltr">' + esc(expl) + '</textarea></label>' +
+    '<div class="row" style="margin-top:8px"><button class="save">ثبت</button>' +
+    '<button class="cancel">انصراف</button><span class="emsg"></span></div>';
+  card.querySelector(".qhead").after(form);
+  form.querySelector(".cancel").onclick = () => form.remove();
+  form.querySelector(".save").onclick = async () => {{
+    const newOpts = Array.from(form.querySelectorAll(".eopt")).map(i => i.value);
+    const cval = form.querySelector(".ecorrect").value;
+    const body = {{ slug, page, number,
+      text: form.querySelector(".etext").value,
+      options: newOpts,
+      explanation: form.querySelector(".eexp").value }};
+    if (cval) body.correct = parseInt(cval);
+    form.querySelector(".emsg").textContent = "در حال ذخیره…";
+    const r = await fetch("api/edit", {{ method:"POST", headers:{{"Content-Type":"application/json"}}, body: JSON.stringify(body) }});
+    if (!r.ok) {{ form.querySelector(".emsg").innerHTML = '<span class="err">خطا در ذخیره</span>'; return; }}
+    form.remove();
+    const stmt = card.querySelector(".qtext");
+    if (stmt) stmt.textContent = body.text;
+    let optDiv = card.querySelector(".opts");
+    if (!optDiv) {{
+      optDiv = document.createElement("div");
+      optDiv.className = "opts";
+      const expRef = card.querySelector(".exp");
+      if (expRef) expRef.before(optDiv); else if (stmt) stmt.after(optDiv); else card.appendChild(optDiv);
+    }}
+    optDiv.innerHTML = newOpts.map((o,i) =>
+      '<span class="opt' + (body.correct === i+1 ? ' good' : '') + '">(' + (i+1) + ') ' + esc(o) + '</span>').join('');
+    let expDiv = card.querySelector(".exp");
+    if (!expDiv) {{ expDiv = document.createElement("div"); expDiv.className = "exp"; card.appendChild(expDiv); }}
+    expDiv.textContent = body.explanation;
+    const badge = card.querySelector(".badge");
+    if (badge) {{
+      badge.textContent = body.correct ? 'گزینهٔ صحیح: ' + body.correct : 'گزینهٔ صحیح نامشخص';
+      badge.classList.toggle("off", !body.correct);
+    }}
+    const newRaw = encodeURIComponent(JSON.stringify({{text: body.text, options: newOpts, explanation: body.explanation, correct: body.correct || null}}));
+    card.setAttribute("data-src", newRaw);
+    renderMath(card);
+    if (!card.querySelector(".edited")) {{
+      card.querySelector(".qhead").insertAdjacentHTML("beforeend", ' <span class="edited">✔ ویرایش‌شده</span>');
+    }}
+  }};
+}}
+
+loadExams();
+
+// ---- tabs (attached last, after all functions above are declared) ----
+document.querySelectorAll(".tab").forEach(t => {{
+  t.onclick = () => {{
+    document.querySelectorAll(".tab").forEach(x => x.classList.toggle("active", x === t));
+    document.querySelectorAll(".tabpage").forEach(p => p.classList.remove("active"));
+    document.getElementById("tab-" + t.getAttribute("data-tab")).classList.add("active");
+    if (t.getAttribute("data-tab") === "build" && typeof loadBuildExams === "function") loadBuildExams();
+    if (t.getAttribute("data-tab") === "ans" && typeof loadSheets === "function") loadSheets();
+  }};
+}});
 loadExams();
 </script>
 </body>
@@ -588,14 +807,20 @@ def parse_multipart(body: bytes, boundary: bytes) -> dict[str, tuple[str, bytes]
     return out
 
 
-def _render_page() -> str:
-    models = qprep.list_vlm_models() or [qprep.DEFAULT_MODEL]
-    default = qprep.DEFAULT_MODEL if qprep.DEFAULT_MODEL in models else models[0]
-    options = "".join(
+def _model_options(models: list[str], default: str) -> str:
+    return "".join(
         f'<option value="{m}"{" selected" if m == default else ""}>{m}</option>'
         for m in models
     )
-    return PAGE.format(options=options, concurrency=qprep.DEFAULT_CONCURRENCY)
+
+
+def _render_page() -> str:
+    models = qprep.list_vlm_models() or [qprep.DEFAULT_MODEL]
+    default = qprep.DEFAULT_MODEL if qprep.DEFAULT_MODEL in models else models[0]
+    ans_default = "qwen3.8-flash" if "qwen3.8-flash" in models else default
+    return PAGE.format(options=_model_options(models, default),
+                       ans_options=_model_options(models, ans_default),
+                       concurrency=qprep.DEFAULT_CONCURRENCY)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -605,6 +830,8 @@ class Handler(BaseHTTPRequestHandler):
     def _send(self, code: int, body: bytes, ctype="application/json"):
         self.send_response(code)
         self.send_header("Content-Type", ctype + "; charset=utf-8")
+        if ctype == "text/html":
+            self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -692,11 +919,24 @@ class Handler(BaseHTTPRequestHandler):
             concurrency = 1
         concurrency = max(1, min(16, concurrency))
         force = form.get("force", ("", b""))[1] == b"1"
+        kind = (form.get("kind", ("", b""))[1].decode("utf-8", "replace")).strip()
+        if kind not in ("exam", "answers"):
+            kind = "exam"
+        page_range = None
+        try:
+            first = int((form.get("from", ("", b""))[1]).decode() or 0)
+            last = int((form.get("to", ("", b""))[1]).decode() or 0)
+        except ValueError:
+            first = last = 0
+        if first > 0 or last > 0:
+            page_range = (max(1, first or 1), last if last >= max(1, first) else 10 ** 9)
         job = uuid.uuid4().hex[:12]
         with LOCK:
             JOBS[job] = {"status": "running", "stage": "queued", "done": 0, "total": 0,
                          "message": "در صف…", "file": safe}
-        threading.Thread(target=run_job, args=(job, dest, model, force, concurrency), daemon=True).start()
+        threading.Thread(target=run_job,
+                         args=(job, dest, model, force, concurrency, kind, page_range),
+                         daemon=True).start()
         self._json({"job": job})
 
     def _handle_edit(self):
@@ -718,11 +958,22 @@ class Handler(BaseHTTPRequestHandler):
         if options is not None and not isinstance(options, list):
             self._json({"error": "options must be a list"}, 400)
             return
+        correct = payload.get("correct")
+        if correct in ("", None):
+            correct = None
+        else:
+            try:
+                correct = int(correct)
+            except (TypeError, ValueError):
+                self._json({"error": "correct must be 1..4"}, 400)
+                return
         try:
             q = qprep.save_question_edit(
                 STORE, slug, page, number,
                 text=payload.get("text"),
                 options=[str(o) for o in options] if options is not None else None,
+                explanation=payload.get("explanation"),
+                correct=correct,
                 reset=bool(payload.get("reset")),
             )
         except qprep.QPrepError as e:

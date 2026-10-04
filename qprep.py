@@ -179,26 +179,70 @@ def vlm_json(image_path: Path, prompt: str, model: str, timeout: int = REQUEST_T
 # ---------------------------------------------------------------------------
 
 
-def render_pages(pdf: Path, pages_dir: Path, dpi: int) -> int:
-    """Rasterize the PDF to page-NNNN.jpg (downscaled). Returns page count."""
+def _pymupdf():
+    """Return the pymupdf module (or fitz), or None if unavailable."""
+    try:
+        import pymupdf
+        return pymupdf
+    except ImportError:
+        try:
+            import fitz
+            return fitz
+        except ImportError:
+            return None
+
+
+def render_pages(pdf: Path, pages_dir: Path, dpi: int,
+                 first: int | None = None, last: int | None = None) -> int:
+    """Rasterize the PDF to page-NNNN.jpg (downscaled). Returns page count.
+
+    ``first``/``last`` are a 1-based inclusive page range; None means the whole
+    document. Files are named by their original 1-based page number (minus 1),
+    so a range keeps the real page identity.
+    """
     from PIL import Image
 
     import tempfile
 
     pages_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory() as td:
-        subprocess.run(
-            ["pdftoppm", "-r", str(dpi), "-png", str(pdf), f"{td}/pg"],
-            check=True, capture_output=True,
-        )
-        rasters = sorted(Path(td).glob("pg-*.png"))
-        for i, ras in enumerate(rasters):
-            im = Image.open(ras).convert("RGB")
+    limit = (["-f", str(first), "-l", str(last)]
+             if first or last else [])
+    if shutil.which("pdftoppm"):
+        offset = (first - 1) if first else 0
+        with tempfile.TemporaryDirectory() as td:
+            subprocess.run(
+                ["pdftoppm", "-r", str(dpi), "-png", *limit, str(pdf), f"{td}/pg"],
+                check=True, capture_output=True,
+            )
+            rasters = sorted(Path(td).glob("pg-*.png"))
+            for j, ras in enumerate(rasters):
+                i = offset + j
+                im = Image.open(ras).convert("RGB")
+                if max(im.size) > MAX_IMAGE_DIM:
+                    ratio = MAX_IMAGE_DIM / max(im.size)
+                    im = im.resize((int(im.width * ratio), int(im.height * ratio)))
+                im.save(pages_dir / f"page-{i:04d}.jpg", quality=85)
+            return len(rasters)
+    # fallback: PyMuPDF rasterization (used when poppler-utils is absent)
+    pm = _pymupdf()
+    if pm is None:
+        raise QPrepError("need pdftoppm (poppler-utils) or the pymupdf package to render pages")
+    doc = pm.open(pdf)
+    try:
+        indices = range((first or 1) - 1, min(last or doc.page_count, doc.page_count))
+        count = 0
+        for i in indices:
+            page = doc[i]
+            pix = page.get_pixmap(dpi=dpi, alpha=False)
+            im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
             if max(im.size) > MAX_IMAGE_DIM:
                 ratio = MAX_IMAGE_DIM / max(im.size)
                 im = im.resize((int(im.width * ratio), int(im.height * ratio)))
             im.save(pages_dir / f"page-{i:04d}.jpg", quality=85)
-    return len(rasters)
+            count += 1
+        return count
+    finally:
+        doc.close()
 
 
 # ---------------------------------------------------------------------------
@@ -232,22 +276,38 @@ def page_text_words(pdf: Path, page_no: int) -> tuple[float, float, list[tuple[f
     """Return (width, height, words) with PDF-point coords for a 1-based page."""
     import html as _html
 
-    out = subprocess.run(
-        ["pdftotext", "-bbox-layout", "-f", str(page_no), "-l", str(page_no), str(pdf), "-"],
-        capture_output=True,
-    ).stdout.decode("utf-8", "replace")
-    pm = _PAGE_RE.search(out)
-    if not pm:
+    if shutil.which("pdftotext"):
+        out = subprocess.run(
+            ["pdftotext", "-bbox-layout", "-f", str(page_no), "-l", str(page_no), str(pdf), "-"],
+            capture_output=True,
+        ).stdout.decode("utf-8", "replace")
+        pm = _PAGE_RE.search(out)
+        if not pm:
+            return 0.0, 0.0, []
+        width, height = float(pm.group(1)), float(pm.group(2))
+        words = []
+        for m in _WORD_RE.finditer(pm.group(3)):
+            words.append((
+                float(m.group(1)), float(m.group(2)),
+                float(m.group(3)), float(m.group(4)),
+                _html.unescape(m.group(5)),
+            ))
+        return width, height, words
+    # fallback: PyMuPDF word boxes (used when poppler-utils is absent)
+    pmmod = _pymupdf()
+    if pmmod is None:
         return 0.0, 0.0, []
-    width, height = float(pm.group(1)), float(pm.group(2))
-    words = []
-    for m in _WORD_RE.finditer(pm.group(3)):
-        words.append((
-            float(m.group(1)), float(m.group(2)),
-            float(m.group(3)), float(m.group(4)),
-            _html.unescape(m.group(5)),
-        ))
-    return width, height, words
+    doc = pmmod.open(pdf)
+    try:
+        if not (1 <= page_no <= doc.page_count):
+            return 0.0, 0.0, []
+        page = doc[page_no - 1]
+        rect = page.rect
+        words = [(float(w[0]), float(w[1]), float(w[2]), float(w[3]), str(w[4]))
+                 for w in page.get_text("words")]
+        return rect.width, rect.height, words
+    finally:
+        doc.close()
 
 
 def _layer_markers(width: float, words) -> list[tuple[int, tuple]]:
@@ -599,6 +659,104 @@ def extract_page(page_img: Path, model: str, raw_dir: Path) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# per-page extraction (answer sheets)
+# ---------------------------------------------------------------------------
+
+ANSWER_PROMPT = """این تصویر یک صفحه از «پاسخ‌نامهٔ» یک آزمون تستی فارسی است. همهٔ پاسخ‌های آن را استخراج کن، فقط JSON:
+{"answers":[{"number":2,"correct":4,"question_text":"صورت سوال اگر در پاسخ‌نامه چاپ شده یا null","options":["گزینه۱","گزینه۲","گزینه۳","گزینه۴"] یا null,"has_figure":false,"figure_bbox":null,"answer_bbox":[0.03,0.36,0.97,0.95],"explanation":"شرح کامل حل"}]}
+
+قواعد:
+۱) شمارهٔ سوال فقط عددی است که در حاشیهٔ راست صفحه، قبل از خط تیره، در شروع بلوک چاپ شده (مثل «۲۷-») و معمولاً ۱ یا ۲ رقم است؛ «۱۰۰-۱» در این آزمون‌ها وجود ندارد. «۱۰-۱» یعنی ۱۰۱. همیشه عدد کامل ساده بنویس. ترتیب صعودی.
+۲) سربرگ «پاسخ: گزینهٔ ...» (نوار رنگی) شروع سوال جدید نیست؛ متعلق به سوالِ بلافاصله بالای خودش است. اگر سوالِ بالای سربرگ در همین صفحه نبود (ادامه از صفحهٔ قبل)، آن سربرگ را یک بلوک جدا با شمارهٔ همان سوال حساب کن. شمارهٔ صفحهٔ کتاب درسیِ داخل سربرگ (مثل «صفحهٔ ۱۶۲۰-۱۶۲») هرگز شمارهٔ سوال نیست.
+۳) correct: گزینهٔ صحیح را از سربرگ «پاسخ: گزینهٔ ...» بگیر و همیشه به صورت عدد ۱ تا ۴ بنویس. اگر در بلوک اصلاً اشاره‌ای به گزینهٔ صحیح نشده بود null.
+۴) question_text: فقط اگر صورت سوال واقعاً در پاسخ‌نامه تکرار شده پر کن؛ وگرنه null. هرگز صورت سوال را از حفظ نساز.
+۵) options: فقط اگر هر چهار گزینه با مقدارشان چاپ شده (گاهی به شکل فشرده «(۱) ۲ (۲) ۳ ...»)؛ مقدار هر گزینه را جدا بنویس. وگرنه null.
+۶) explanation: کل مراحل حل و توضیح بعد از سربرگ «پاسخ» را بنویس. همهٔ فرمول‌های ریاضی و شیمی را با LaTeX و داخل $...$ بنویس (مثل $y=3-2f(-2x)$ ، $\\\\frac{8}{5}$ ، $\\\\int_0^1 x^2\\\\,dx$). در JSON هر بک‌اسلش را دوبار بنویس. متن فارسی بیرون از $...$ بماند.
+۷) جعبه‌های دانش و کارت‌های حاشیه‌ای («کارت زرد»، «کارت سبز»، «نکته»، «به نمونهٔ حل ببین»، «هشدار») و مثال‌ها و تست‌های داخل آنها جزو آزمون نیستند؛ استخراج نکن.
+۸) اگر بالای صفحه فقط ادامهٔ حل سوالِ صفحهٔ قبل است (بدون شمارهٔ چاپ‌شدهٔ جدید)، آن را با number=null و explanation بنویس.
+۹) مختصات bbox را همیشه نرمال‌شده بین ۰ و ۱ بده (۰=چپ/بالا، ۱=راست/پایین). هرگز مختصات پیکسلی نده.
+۱۰) answer_bbox دور کل بلوک پاسخ (از شمارهٔ سوال تا انتهای حل همان سوال در همین صفحه، شامل صورت و گزینه‌ها اگر چاپ شده).
+۱۱) اگر در بلوک شکل/نمودار/جدولِ ضروری برای فهم پاسخ هست، has_figure=true و figure_bbox دقیقاً دور همان شکل؛ وگرنه has_figure=false و figure_bbox=null.
+۱۲) صفحهٔ بدون پاسخ (مثل صفحهٔ اول با فقط جدول اطلاعات): {"answers":[]}.
+
+بدون توضیح، بدون فرایند فکر، فقط JSON."""
+
+
+def _parse_correct(raw) -> int | None:
+    """Parse a correct-option marker into 1..4 (accepts ۳, '2', 'گزینه ۳')."""
+    if raw is None:
+        return None
+    m = re.search(r"[0-9۰-۹]", to_ascii_digits(str(raw)))
+    if not m:
+        return None
+    v = int(m.group())
+    return v if 1 <= v <= 4 else None
+
+
+def extract_answer_page(page_img: Path, model: str, raw_dir: Path) -> list[dict]:
+    """Return the list of answer-sheet records found on one page image."""
+    reply = vlm_json(page_img, ANSWER_PROMPT, model)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    raw_dir.joinpath(page_img.stem + ".json").write_text(reply, encoding="utf-8")
+
+    data = parse_json_reply(reply)
+    items = []
+    if isinstance(data, dict):
+        for key in ("answers", "questions"):
+            if isinstance(data.get(key), list):
+                items = data[key]
+                break
+
+    out: list[dict] = []
+    for q in items:
+        if not isinstance(q, dict):
+            continue
+        text = str(q.get("question_text") or "").strip()
+        prefix = re.match(r"^\s*[(\[]?\s*(\d{1,3}\s*[-–]\s*\d{1,3})\s*[)\]]?\s+", text)
+        num = parse_question_number(prefix.group(1)) if prefix else None
+        if num is None and q.get("number") is not None:
+            num = parse_question_number(q["number"])
+        opts = [str(o).strip() for o in (q.get("options") or []) if str(o).strip()]
+        expl = str(q.get("explanation") or "").strip()
+        if num is None:
+            # no printed number: a continuation of the previous question's
+            # solution; keep only if it actually carries content
+            if not expl:
+                continue
+            out.append({
+                "number": None,
+                "continuation": True,
+                "page": int(page_img.stem.split("-")[1]),
+                "correct": None,
+                "text": "",
+                "options": [],
+                "explanation": expl,
+                "has_figure": False,
+                "question_bbox": None,
+                "figure_bbox": None,
+                "question_image": None,
+                "figure_image": None,
+            })
+            continue
+        if not text and not opts and not expl:
+            continue  # nothing usable (junk band misread)
+        out.append({
+            "number": num,
+            "page": int(page_img.stem.split("-")[1]),
+            "correct": _parse_correct(q.get("correct")),
+            "text": text,
+            "options": opts,
+            "explanation": expl,
+            "has_figure": bool(q.get("has_figure")),
+            "question_bbox": q.get("answer_bbox") or q.get("question_bbox"),
+            "figure_bbox": q.get("figure_bbox"),
+            "question_image": None,
+            "figure_image": None,
+        })
+    return out
+
+
+# ---------------------------------------------------------------------------
 # store
 # ---------------------------------------------------------------------------
 
@@ -650,8 +808,15 @@ def _crop_from_pixel_box(page_img: Path, box, out_path: Path) -> bool:
 
 def preprocess(pdf: Path, store: Path, model: str = DEFAULT_MODEL, dpi: int = DEFAULT_DPI,
                force: bool = False, progress=None, use_textlayer: bool = True,
-               concurrency: int = DEFAULT_CONCURRENCY) -> dict:
-    """Preprocess one PDF into the store; returns its meta dict."""
+               concurrency: int = DEFAULT_CONCURRENCY, kind: str = "exam",
+               page_range: tuple[int, int] | None = None) -> dict:
+    """Preprocess one PDF into the store; returns its meta dict.
+
+    kind="exam" processes a question paper, kind="answers" an answer sheet
+    (correct option + explanation per question; no text-layer cross-check).
+    ``page_range`` is a 1-based inclusive (first, last); None = whole PDF.
+    """
+    is_ans = kind == "answers"
     slug = slugify(pdf)
     root = store / slug
     meta_path = root / "meta.json"
@@ -664,14 +829,19 @@ def preprocess(pdf: Path, store: Path, model: str = DEFAULT_MODEL, dpi: int = DE
     raw_dir = root / "raw"
     q_dir = root / "questions"
     f_dir = root / "figures"
+    item_label = "پاسخ" if is_ans else "سوال"
 
     def report(stage: str, done: int, total: int, msg: str = ""):
         if progress:
             progress(stage, done, total, msg)
 
     report("render", 0, 0, "رندر صفحه‌ها…")
-    count = render_pages(pdf, pages_dir, dpi)
-    report("render", count, count, f"{count} صفحه رندر شد")
+    count = render_pages(pdf, pages_dir, dpi,
+                         first=page_range[0] if page_range else None,
+                         last=page_range[1] if page_range else None)
+    indices = sorted(int(p.stem.split("-")[1]) for p in pages_dir.glob("page-*.jpg"))
+    rng = f" (صفحهٔ {page_range[0]} تا {page_range[1]})" if page_range else ""
+    report("render", count, count, f"{count} صفحه رندر شد{rng}")
 
     all_questions: list[dict] = []
     pages_meta: list[dict] = []
@@ -679,21 +849,25 @@ def preprocess(pdf: Path, store: Path, model: str = DEFAULT_MODEL, dpi: int = DE
     def process_one(i: int) -> tuple[list[dict], dict]:
         """Extract one page (text layer + VLM) and crop its images."""
         page_img = pages_dir / f"page-{i:04d}.jpg"
-        try:
-            layer = textlayer_for_page(pdf, i + 1) if use_textlayer else {}
-        except Exception:  # noqa: BLE001 - text layer is best-effort
-            layer = {}
+        layer = {}
+        if use_textlayer and not is_ans:
+            try:
+                layer = textlayer_for_page(pdf, i + 1)
+            except Exception:  # noqa: BLE001 - text layer is best-effort
+                layer = {}
         if layer:
             raw_dir.mkdir(parents=True, exist_ok=True)
             (raw_dir / f"page-{i:04d}.layer.json").write_text(
                 json.dumps(layer, ensure_ascii=False, indent=1), encoding="utf-8")
         try:
-            qs = extract_page(page_img, model, raw_dir)
+            qs = (extract_answer_page(page_img, model, raw_dir) if is_ans
+                  else extract_page(page_img, model, raw_dir))
         except QPrepError as e:
             return [], {"page": i, "image": f"pages/page-{i:04d}.jpg", "error": str(e), "count": 0}
 
         # trust printed numbers from the text layer when counts agree
-        qs = renumber_from_layer(qs, layer)
+        if not is_ans:
+            qs = renumber_from_layer(qs, layer)
 
         from PIL import Image
 
@@ -702,6 +876,9 @@ def preprocess(pdf: Path, store: Path, model: str = DEFAULT_MODEL, dpi: int = DE
 
         recs: list[dict] = []
         for rec in qs:
+            if rec.get("continuation"):
+                recs.append(rec)
+                continue
             qb = normalize_bbox(rec.get("question_bbox"), W, H)
             fb = normalize_bbox(rec.get("figure_bbox"), W, H)
             qname = f"q{rec['number']:03d}_p{i:04d}.jpg"
@@ -728,14 +905,14 @@ def preprocess(pdf: Path, store: Path, model: str = DEFAULT_MODEL, dpi: int = DE
     report("extract", 0, count, f"استخراج {count} صفحه با {workers} کار موازی…")
     results: dict[int, tuple[list[dict], dict]] = {}
     if workers == 1:
-        for i in range(count):
+        for i in indices:
             results[i] = process_one(i)
             report("extract", i + 1, count, f"صفحه {i + 1} از {count} استخراج شد")
     else:
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            futures = {ex.submit(process_one, i): i for i in range(count)}
+            futures = {ex.submit(process_one, i): i for i in indices}
             done = 0
             for fut in as_completed(futures):
                 i = futures[fut]
@@ -747,21 +924,31 @@ def preprocess(pdf: Path, store: Path, model: str = DEFAULT_MODEL, dpi: int = DE
                 done += 1
                 report("extract", done, count, f"{done} از {count} صفحه استخراج شد")
 
-    for i in range(count):
+    for i in indices:
         recs, pmeta = results.get(i, ([], {"page": i, "count": 0}))
         if pmeta.get("error"):
             report("extract", i + 1, count, f"خطای صفحه {i + 1}: {pmeta['error']}")
-        all_questions.extend(recs)
+        for rec in recs:
+            # answer sheets: a numberless block continues the previous solution
+            if rec.get("continuation"):
+                if is_ans and all_questions and rec.get("explanation"):
+                    last = all_questions[-1]
+                    last["explanation"] = (last.get("explanation", "") + "\n"
+                                           + rec["explanation"]).strip()
+                continue
+            all_questions.append(rec)
         pages_meta.append(pmeta)
 
-    all_questions.sort(key=lambda r: (r["page"], r["number"]))
+    all_questions.sort(key=lambda r: (r["page"], r["number"] or 0))
     meta = {
         "source": str(pdf),
         "file": pdf.name,
         "slug": slug,
+        "kind": kind,
         "model": model,
         "dpi": dpi,
         "page_count": count,
+        "page_range": list(page_range) if page_range else None,
         "count": len(all_questions),
         "suspect_count": sum(1 for r in all_questions if r.get("suspect")),
         "edited_count": sum(1 for r in all_questions if r.get("edited")),
@@ -771,7 +958,7 @@ def preprocess(pdf: Path, store: Path, model: str = DEFAULT_MODEL, dpi: int = DE
     root.mkdir(parents=True, exist_ok=True)
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
     _update_index(store, meta)
-    report("done", count, count, f"{len(all_questions)} سوال ذخیره شد")
+    report("done", count, count, f"{len(all_questions)} {item_label} ذخیره شد")
     return meta
 
 
@@ -789,6 +976,7 @@ def _update_index(store: Path, meta: dict) -> None:
         "slug": meta["slug"],
         "file": meta["file"],
         "source": meta["source"],
+        "kind": meta.get("kind", "exam"),
         "count": meta.get("count", 0),
         "suspect_count": meta.get("suspect_count", 0),
         "edited_count": meta.get("edited_count", 0),
@@ -1024,13 +1212,16 @@ def find_question(meta: dict, page: int, number: int) -> dict | None:
 def save_question_edit(store: Path, slug: str, page: int, number: int,
                        text: str | None = None,
                        options: list[str] | None = None,
+                       explanation: str | None = None,
+                       correct: int | None = None,
                        reset: bool = False) -> dict:
     """Apply a human edit to one question and persist meta.json.
 
     Records ``edited=True`` (with a timestamp) so the review is visible later.
     Because a human has reviewed the question, any automated ``suspect`` flag is
     cleared. With ``reset=True`` the stored record's text/options are cleared of
-    the edit marker (still keeps the current values).
+    the edit marker (still keeps the current values). Answer-sheet records also
+    accept ``explanation`` and ``correct`` (1..4).
     """
     import datetime
 
@@ -1043,6 +1234,13 @@ def save_question_edit(store: Path, slug: str, page: int, number: int,
         q["text"] = text
     if options is not None:
         q["options"] = options
+    if explanation is not None:
+        q["explanation"] = explanation
+    if correct is not None:
+        c = _parse_correct(correct)
+        if c is None:
+            raise QPrepError("correct option must be 1..4")
+        q["correct"] = c
 
     q["edited"] = not reset
     if reset:
@@ -1077,13 +1275,18 @@ def cmd_process(args) -> int:
         print(f"[{stage}] {msg}", file=sys.stderr)
 
     try:
+        page_range = None
+        if getattr(args, "first", None) or getattr(args, "last", None):
+            page_range = (args.first or 1, args.last or 10 ** 9)
         meta = preprocess(pdf, Path(args.store), model=args.model, dpi=args.dpi,
                           force=args.force, progress=progress, use_textlayer=not args.no_textlayer,
-                          concurrency=args.concurrency)
+                          concurrency=args.concurrency, kind=args.kind,
+                          page_range=page_range)
     except QPrepError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
-    print(f"[qprep] {meta['slug']}: {meta['count']} سوال "
+    label = "پاسخ" if args.kind == "answers" else "سوال"
+    print(f"[qprep] {meta['slug']}: {meta['count']} {label} "
           f"({meta.get('suspect_count', 0)} مشکوک) در {Path(args.store) / meta['slug']}")
     return 0
 
@@ -1102,8 +1305,14 @@ def cmd_list(args) -> int:
 
 def cmd_show(args) -> int:
     meta = load_meta(Path(args.store), args.slug)
-    print(f"{meta['file']}: {meta['count']} سوال ({meta.get('suspect_count', 0)} مشکوک)")
+    kind = " (پاسخ‌نامه)" if meta.get("kind") == "answers" else ""
+    print(f"{meta['file']}: {meta['count']} {('پاسخ' if kind else 'سوال')} ({meta.get('suspect_count', 0)} مشکوک){kind}")
     for q in meta["questions"]:
+        if kind:
+            corr = f" گزینه={q.get('correct')}" if q.get("correct") else ""
+            fig = " +شکل" if q.get("has_figure") else ""
+            print(f"  پاسخ {q['number']} (صفحه {q['page'] + 1}){corr}{fig}: {q.get('explanation', '')[:70]}")
+            continue
         fig = " +شکل" if q.get("has_figure") else ""
         flag = " ⚠مشکوک" if q.get("suspect") else ""
         print(f"  سوال {q['number']} (صفحه {q['page'] + 1}){fig}{flag}: {q['text'][:70]}")
@@ -1137,6 +1346,12 @@ def main() -> int:
     p.add_argument("--dpi", type=int, default=DEFAULT_DPI)
     p.add_argument("--force", action="store_true", help="reprocess even if already stored")
     p.add_argument("--no-textlayer", action="store_true", help="skip the PDF text-layer cross-check")
+    p.add_argument("--kind", choices=("exam", "answers"), default="exam",
+                   help="exam = question paper, answers = answer sheet")
+    p.add_argument("--first", type=int, default=None, metavar="N",
+                   help="first page to process (1-based, default 1)")
+    p.add_argument("--last", type=int, default=None, metavar="N",
+                   help="last page to process (default: last page)")
     p.add_argument("-j", "--concurrency", type=int, default=DEFAULT_CONCURRENCY,
                    help=f"pages processed in parallel (default {DEFAULT_CONCURRENCY})")
     p.set_defaults(func=cmd_process)
