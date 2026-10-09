@@ -715,6 +715,7 @@ def extract_answer_page(page_img: Path, model: str, raw_dir: Path) -> list[dict]
                 break
 
     out: list[dict] = []
+    pageno = int(page_img.stem.split("-")[1])
     for q in items:
         if not isinstance(q, dict):
             continue
@@ -725,32 +726,37 @@ def extract_answer_page(page_img: Path, model: str, raw_dir: Path) -> list[dict]
             num = parse_question_number(q["number"])
         opts = [str(o).strip() for o in (q.get("options") or []) if str(o).strip()]
         expl = str(q.get("explanation") or "").strip()
+        correct = _parse_correct(q.get("correct"))
         if num is None:
-            # no printed number: a continuation of the previous question's
-            # solution; keep only if it actually carries content
-            if not expl:
+            if correct is None and not text and not opts:
+                # no printed number and no answer marker: a continuation of
+                # the previous question's solution; keep only if it actually
+                # carries content
+                if not expl:
+                    continue
+                out.append({
+                    "number": None,
+                    "continuation": True,
+                    "page": pageno,
+                    "correct": None,
+                    "text": "",
+                    "options": [],
+                    "explanation": expl,
+                    "has_figure": False,
+                    "question_bbox": None,
+                    "figure_bbox": None,
+                    "question_image": None,
+                    "figure_image": None,
+                })
                 continue
-            out.append({
-                "number": None,
-                "continuation": True,
-                "page": int(page_img.stem.split("-")[1]),
-                "correct": None,
-                "text": "",
-                "options": [],
-                "explanation": expl,
-                "has_figure": False,
-                "question_bbox": None,
-                "figure_bbox": None,
-                "question_image": None,
-                "figure_image": None,
-            })
-            continue
+            # a numberless block that still names the correct option: some
+            # sheets print no question numbers at all — keep it standalone
         if not text and not opts and not expl:
             continue  # nothing usable (junk band misread)
         out.append({
             "number": num,
-            "page": int(page_img.stem.split("-")[1]),
-            "correct": _parse_correct(q.get("correct")),
+            "page": pageno,
+            "correct": correct,
             "text": text,
             "options": opts,
             "explanation": expl,
@@ -882,17 +888,21 @@ def preprocess(pdf: Path, store: Path, model: str = DEFAULT_MODEL, dpi: int = DE
             W, H = im.size
 
         recs: list[dict] = []
+        unk = 0
         for rec in qs:
             if rec.get("continuation"):
                 recs.append(rec)
                 continue
             qb = normalize_bbox(rec.get("question_bbox"), W, H)
             fb = normalize_bbox(rec.get("figure_bbox"), W, H)
-            qname = f"q{rec['number']:03d}_p{i:04d}.jpg"
+            ntag = (f"{rec['number']:03d}" if rec.get("number") is not None
+                    else f"x{unk:03d}")
+            unk += 1
+            qname = f"q{ntag}_p{i:04d}.jpg"
             if qb and _crop_from_pixel_box(page_img, qb, q_dir / qname):
                 rec["question_image"] = f"questions/{qname}"
             if rec.get("has_figure") and fb:
-                fname = f"q{rec['number']:03d}_p{i:04d}.jpg"
+                fname = f"q{ntag}_p{i:04d}.jpg"
                 if _crop_save(page_img, fb, f_dir / fname):
                     rec["figure_image"] = f"figures/{fname}"
             rec["page_image"] = f"pages/page-{i:04d}.jpg"
@@ -947,6 +957,11 @@ def preprocess(pdf: Path, store: Path, model: str = DEFAULT_MODEL, dpi: int = DE
         pages_meta.append(pmeta)
 
     all_questions.sort(key=lambda r: (r["page"], r["number"] or 0))
+    if is_ans and all_questions and all(r.get("number") is None for r in all_questions):
+        # sheets with no printed question numbers: one block per question,
+        # in document order
+        for k, r in enumerate(all_questions, 1):
+            r["number"] = k
     meta = {
         "source": str(pdf),
         "file": pdf.name,
