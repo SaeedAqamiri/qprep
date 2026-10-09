@@ -819,6 +819,70 @@ def _crop_from_pixel_box(page_img: Path, box, out_path: Path) -> bool:
     return _crop_save(page_img, box, out_path)
 
 
+def _page_records(pdf: Path, page_img: Path, page_no: int, root: Path, model: str,
+                  is_ans: bool, use_textlayer: bool) -> tuple[list[dict], dict]:
+    """Extract one page (text layer + VLM), crop images, return (recs, page_meta)."""
+    raw_dir = root / "raw"
+    q_dir = root / "questions"
+    f_dir = root / "figures"
+    layer = {}
+    if use_textlayer and not is_ans:
+        try:
+            layer = textlayer_for_page(pdf, page_no + 1)
+        except Exception:  # noqa: BLE001 - text layer is best-effort
+            layer = {}
+    if layer:
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        (raw_dir / f"page-{page_no:04d}.layer.json").write_text(
+            json.dumps(layer, ensure_ascii=False, indent=1), encoding="utf-8")
+    try:
+        qs = (extract_answer_page(page_img, model, raw_dir) if is_ans
+              else extract_page(page_img, model, raw_dir))
+    except QPrepError as e:
+        return [], {"page": page_no, "image": f"pages/page-{page_no:04d}.jpg",
+                    "error": str(e), "count": 0}
+
+    # trust printed numbers from the text layer when counts agree
+    if not is_ans:
+        qs = renumber_from_layer(qs, layer)
+
+    from PIL import Image
+
+    with Image.open(page_img) as im:
+        W, H = im.size
+
+    recs: list[dict] = []
+    unk = 0
+    for rec in qs:
+        if rec.get("continuation"):
+            recs.append(rec)
+            continue
+        qb = normalize_bbox(rec.get("question_bbox"), W, H)
+        fb = normalize_bbox(rec.get("figure_bbox"), W, H)
+        ntag = (f"{rec['number']:03d}" if rec.get("number") is not None
+                else f"x{unk:03d}")
+        unk += 1
+        qname = f"q{ntag}_p{page_no:04d}.jpg"
+        if qb and _crop_from_pixel_box(page_img, qb, q_dir / qname):
+            rec["question_image"] = f"questions/{qname}"
+        if rec.get("has_figure") and fb:
+            fname = f"q{ntag}_p{page_no:04d}.jpg"
+            if _crop_save(page_img, fb, f_dir / fname):
+                rec["figure_image"] = f"figures/{fname}"
+        rec["page_image"] = f"pages/page-{page_no:04d}.jpg"
+
+        if use_textlayer:
+            lay = layer.get(rec["number"])
+            if lay is not None:
+                rec["textlayer"] = {"options": lay["options"], "body_numbers": lay["body_numbers"]}
+            warns = cross_check(rec, lay) if lay is not None else []
+            if warns:
+                rec["suspect"] = True
+                rec["warnings"] = warns
+        recs.append(rec)
+    return recs, {"page": page_no, "image": f"pages/page-{page_no:04d}.jpg", "count": len(qs)}
+
+
 def preprocess(pdf: Path, store: Path, model: str = DEFAULT_MODEL, dpi: int = DEFAULT_DPI,
                force: bool = False, progress=None, use_textlayer: bool = True,
                concurrency: int = DEFAULT_CONCURRENCY, kind: str = "exam",
@@ -860,63 +924,9 @@ def preprocess(pdf: Path, store: Path, model: str = DEFAULT_MODEL, dpi: int = DE
     pages_meta: list[dict] = []
 
     def process_one(i: int) -> tuple[list[dict], dict]:
-        """Extract one page (text layer + VLM) and crop its images."""
-        page_img = pages_dir / f"page-{i:04d}.jpg"
-        layer = {}
-        if use_textlayer and not is_ans:
-            try:
-                layer = textlayer_for_page(pdf, i + 1)
-            except Exception:  # noqa: BLE001 - text layer is best-effort
-                layer = {}
-        if layer:
-            raw_dir.mkdir(parents=True, exist_ok=True)
-            (raw_dir / f"page-{i:04d}.layer.json").write_text(
-                json.dumps(layer, ensure_ascii=False, indent=1), encoding="utf-8")
-        try:
-            qs = (extract_answer_page(page_img, model, raw_dir) if is_ans
-                  else extract_page(page_img, model, raw_dir))
-        except QPrepError as e:
-            return [], {"page": i, "image": f"pages/page-{i:04d}.jpg", "error": str(e), "count": 0}
-
-        # trust printed numbers from the text layer when counts agree
-        if not is_ans:
-            qs = renumber_from_layer(qs, layer)
-
-        from PIL import Image
-
-        with Image.open(page_img) as im:
-            W, H = im.size
-
-        recs: list[dict] = []
-        unk = 0
-        for rec in qs:
-            if rec.get("continuation"):
-                recs.append(rec)
-                continue
-            qb = normalize_bbox(rec.get("question_bbox"), W, H)
-            fb = normalize_bbox(rec.get("figure_bbox"), W, H)
-            ntag = (f"{rec['number']:03d}" if rec.get("number") is not None
-                    else f"x{unk:03d}")
-            unk += 1
-            qname = f"q{ntag}_p{i:04d}.jpg"
-            if qb and _crop_from_pixel_box(page_img, qb, q_dir / qname):
-                rec["question_image"] = f"questions/{qname}"
-            if rec.get("has_figure") and fb:
-                fname = f"q{ntag}_p{i:04d}.jpg"
-                if _crop_save(page_img, fb, f_dir / fname):
-                    rec["figure_image"] = f"figures/{fname}"
-            rec["page_image"] = f"pages/page-{i:04d}.jpg"
-
-            if use_textlayer:
-                lay = layer.get(rec["number"])
-                if lay is not None:
-                    rec["textlayer"] = {"options": lay["options"], "body_numbers": lay["body_numbers"]}
-                warns = cross_check(rec, lay) if lay is not None else []
-                if warns:
-                    rec["suspect"] = True
-                    rec["warnings"] = warns
-            recs.append(rec)
-        return recs, {"page": i, "image": f"pages/page-{i:04d}.jpg", "count": len(qs)}
+        """Extract one page and crop its images."""
+        return _page_records(pdf, pages_dir / f"page-{i:04d}.jpg", i,
+                             root, model, is_ans, use_textlayer)
 
     workers = max(1, min(concurrency, count))
     report("extract", 0, count, f"استخراج {count} صفحه با {workers} کار موازی…")
@@ -981,6 +991,103 @@ def preprocess(pdf: Path, store: Path, model: str = DEFAULT_MODEL, dpi: int = DE
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
     _update_index(store, meta)
     report("done", count, count, f"{len(all_questions)} {item_label} ذخیره شد")
+    return meta
+
+
+def reprocess_pages(store: Path, slug: str, pages: list[int], model: str | None = None,
+                    concurrency: int = DEFAULT_CONCURRENCY, progress=None,
+                    use_textlayer: bool = True) -> dict:
+    """Re-extract only the given pages (0-based) of an already stored exam and
+    merge the results back into its meta. Returns the updated meta."""
+    def report(stage: str, done: int, total: int, msg: str = ""):
+        if progress:
+            progress(stage, done, total, msg)
+
+    root = store / slug
+    meta = json.loads((root / "meta.json").read_text(encoding="utf-8"))
+    kind = meta.get("kind", "exam")
+    is_ans = kind == "answers"
+    item_label = "پاسخ" if is_ans else "سوال"
+    model = model or meta.get("model", DEFAULT_MODEL)
+    pdf = Path(meta["source"])
+    pages_dir = root / "pages"
+    want = sorted(set(pages))
+
+    # render any missing page images first
+    for p in want:
+        if not (pages_dir / f"page-{p:04d}.jpg").is_file():
+            report("render", 0, 0, f"رندر صفحهٔ {p + 1}…")
+            render_pages(pdf, pages_dir, meta.get("dpi", DEFAULT_DPI), first=p + 1, last=p + 1)
+
+    workers = max(1, min(concurrency, len(want)))
+    report("extract", 0, len(want), f"استخراج دوبارهٔ {len(want)} صفحه…")
+    new: dict[int, list[dict]] = {}
+    pmeta: dict[int, dict] = {}
+
+    def one(p: int) -> None:
+        recs, pm = _page_records(pdf, pages_dir / f"page-{p:04d}.jpg", p,
+                                 root, model, is_ans, use_textlayer)
+        new[p] = recs
+        pmeta[p] = pm
+
+    if workers == 1:
+        for k, p in enumerate(want):
+            one(p)
+            report("extract", k + 1, len(want), f"صفحه {p + 1} استخراج شد")
+    else:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(one, p): p for p in want}
+            done = 0
+            for fut in as_completed(futs):
+                done += 1
+                report("extract", done, len(want), f"{done} از {len(want)} صفحه استخراج شد")
+
+    # rebuild the question list: kept pages in stored order, re-extracted pages
+    # in model order, then re-fold continuations across the whole sequence
+    pages_set = set(want)
+    kept: dict[int, list[dict]] = {}
+    for r in meta.get("questions", []):
+        if r.get("page") not in pages_set:
+            kept.setdefault(r["page"], []).append(r)
+    seq: list[dict] = []
+    for pg in sorted(set(kept) | pages_set):
+        seq.extend(kept.get(pg, []))
+        seq.extend(new.get(pg, []))
+    folded: list[dict] = []
+    for r in seq:
+        if r.get("continuation"):
+            if folded and r.get("explanation"):
+                last = folded[-1]
+                last["explanation"] = (last.get("explanation", "") + "\n"
+                                       + r["explanation"]).strip()
+            continue
+        folded.append(r)
+    if is_ans and folded and all(r.get("number") is None for r in folded):
+        for k, r in enumerate(folded, 1):
+            r["number"] = k
+    folded.sort(key=lambda r: (r["page"], r["number"] or 0))
+
+    meta["questions"] = folded
+    meta["count"] = len(folded)
+    meta["suspect_count"] = sum(1 for r in folded if r.get("suspect"))
+    for p in meta.get("pages", []):
+        if p["page"] in pages_set:
+            p["count"] = pmeta.get(p["page"], {}).get("count", p.get("count", 0))
+            err = pmeta.get(p["page"], {}).get("error")
+            if err:
+                p["error"] = err
+            else:
+                p.pop("error", None)
+
+    (root / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1),
+                                    encoding="utf-8")
+    _update_index(store, meta)
+    failed = [p["page"] for p in meta.get("pages", []) if p.get("error")]
+    report("done", len(want), len(want),
+           f"{len(folded)} {item_label} ذخیره شد" +
+           (f"؛ خطا در صفحه‌های {', '.join(str(p + 1) for p in failed)}" if failed else ""))
     return meta
 
 

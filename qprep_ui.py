@@ -47,12 +47,13 @@ def _progress(job_id: str):
 def run_job(job_id: str, pdf: Path, model: str, force: bool, concurrency: int,
             kind: str = "exam", page_range: tuple[int, int] | None = None):
     try:
+        cached = (STORE / qprep.slugify(pdf) / "meta.json").is_file() and not force
         meta = qprep.preprocess(pdf, STORE, model=model, force=force,
                                 concurrency=concurrency, progress=_progress(job_id),
                                 kind=kind, page_range=page_range)
         with LOCK:
             JOBS[job_id].update(status="done", slug=meta["slug"], count=meta["count"],
-                                suspect=meta.get("suspect_count", 0))
+                                suspect=meta.get("suspect_count", 0), cached=cached)
     except Exception as e:  # noqa: BLE001
         with LOCK:
             JOBS[job_id].update(status="error", error=str(e), trace=traceback.format_exc())
@@ -268,12 +269,63 @@ async function poll(job) {{
   $("fill").style.width = pct + "%";
   if (j.status === "done" || j.status === "error") {{
     $("go").disabled = false;
-    if (j.status === "done") $("status").innerHTML = '<span style="color:var(--ok)">تمام شد: ' + j.count + ' سوال' + (j.suspect ? ' — <span style="color:var(--err)">' + j.suspect + ' مشکوک</span>' : '') + '</span>';
+    if (j.status === "done") $("status").innerHTML = '<span style="color:var(--ok)">تمام شد: ' + j.count + ' سوال' + (j.suspect ? ' — <span style="color:var(--err)">' + j.suspect + ' مشکوک</span>' : '') + '</span>' + (j.cached ? ' <span style="color:var(--mut)">— از پردازش قبلی؛ برای استخراج دوباره، «دوباره پردازش» را فعال کن</span>' : '');
     else $("status").innerHTML = '<span class="err">' + (j.error || "خطا") + '</span>';
     loadExams();
     return;
   }}
   setTimeout(() => poll(job), 700);
+}}
+
+function failedPagesHtml(m) {{
+  const bad = (m.pages || []).filter(p => p.error || !p.count);
+  if (!bad.length) return '';
+  return '<div class="card" style="margin-top:14px;padding:12px">' +
+    '<b>صفحه‌های بدون سوال / با خطا</b> <span class="meta">— اگر صفحه واقعاً سوال دارد تیکش را بزن و دوباره پردازش کن؛ کلیک روی تصویر = بزرگ‌نمایی</span><br>' +
+    bad.map(p =>
+      '<label style="display:inline-block;vertical-align:top;text-align:center;margin:8px;border:1px solid var(--line);border-radius:8px;padding:6px;cursor:pointer">' +
+      '<input type="checkbox" class="pgsel" value="' + p.page + '"> صفحهٔ ' + (p.page+1) +
+      (p.error ? ' <span style="color:var(--err)">(خطا)</span>' : ' <span style="color:var(--mut)">(بدون سوال)</span>') + '<br>' +
+      '<img src="' + m.base + '/' + p.image + '" data-full="' + m.base + '/' + p.image + '" style="width:110px;border-radius:6px;margin-top:4px;display:block">' +
+      '</label>').join('') +
+    '<div style="margin-top:8px"><button class="reprobtn">پردازش دوبارهٔ انتخاب‌شده‌ها</button> <span class="reprostat meta"></span></div></div>';
+}}
+
+async function pollRaw(job) {{
+  for (;;) {{
+    const j = await (await fetch("api/progress?job=" + job)).json();
+    if (j.status === "done" || j.status === "error") return j;
+    await new Promise(r => setTimeout(r, 700));
+  }}
+}}
+
+function wireReprocess(container, slug, onDone) {{
+  const btn = container.querySelector('.reprobtn');
+  if (!btn) return;
+  container.querySelectorAll('.pgsel').forEach(el => {{
+    el.onchange = () => {{ el.closest('label').style.borderColor = el.checked ? 'var(--acc)' : 'var(--line)'; }};
+  }});
+  container.querySelectorAll('img[data-full]').forEach(el => {{
+    el.onclick = ev => {{ ev.preventDefault(); showLightbox(el.getAttribute('data-full')); }};
+  }});
+  const stat = container.querySelector('.reprostat');
+  btn.onclick = async () => {{
+    const pages = [...container.querySelectorAll('.pgsel:checked')].map(c => +c.value);
+    if (!pages.length) {{ stat.textContent = 'اول صفحه‌های موردنظر را انتخاب کن'; return; }}
+    btn.disabled = true;
+    stat.textContent = 'در حال پردازش…';
+    try {{
+      const r = await fetch('api/reprocess', {{ method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{slug: slug, pages: pages}}) }});
+      const j = await r.json();
+      if (!r.ok || j.error) throw new Error(j.error || 'خطا');
+      const fin = await pollRaw(j.job);
+      if (fin.status !== 'done') throw new Error(fin.error || 'خطا');
+      if (onDone) await onDone(fin);
+    }} catch (e) {{
+      stat.textContent = 'خطا: ' + (e.message || e);
+      btn.disabled = false;
+    }}
+  }};
 }}
 
 async function loadExams() {{
@@ -300,8 +352,11 @@ async function loadExams() {{
         viewLink.textContent = "نمایش سوال‌ها";
         return;
       }}
-      if (!ql.dataset.loaded) {{
+      const fill = async () => {{
         const m = await (await fetch("api/exam?slug=" + e.slug)).json();
+        div.querySelector(".meta").innerHTML = '— ' + m.count + ' سوال / ' + m.page_count + ' صفحه' +
+          (m.suspect_count ? ' / <span style="color:var(--err)">' + m.suspect_count + ' مشکوک</span>' : '') +
+          (m.edited_count ? ' / <span style="color:var(--ok)">' + m.edited_count + ' ویرایش‌شده</span>' : '');
         ql.innerHTML = m.questions.map(q => {{
         const opts = (q.options || []).map((o,i) => '(' + (i+1) + ') ' + o).join('  ');
         const fig = q.figure_image ? '<img class="thumb" src="' + m.base + '/' + q.figure_image + '" data-full="' + m.base + '/' + q.figure_image + '">' : '';
@@ -319,7 +374,7 @@ async function loadExams() {{
         return '<div class="q" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + raw + '">' +
           '<div class="qhead"><span class="num">سوال ' + q.number + '</span> (صفحه ' + (q.page+1) + ')' + flag + edited + figsaved + btn + figbtn + pagebtn + '</div>' +
           '<div class="qbody"><div class="qtext">' + esc(q.text) + '</div><div class="opts">' + esc(opts) + '</div></div>' + src + fig + full + pagefull + warn + '</div>';
-      }}).join('');
+      }}).join('') + failedPagesHtml(m);
       renderMath(ql);
       ql.querySelectorAll('[data-full]').forEach(el => {{
         el.onclick = ev => {{ ev.preventDefault(); showLightbox(el.getAttribute('data-full')); }};
@@ -330,8 +385,14 @@ async function loadExams() {{
       ql.querySelectorAll('.figbtn').forEach(btn => {{
         btn.onclick = () => startFigureEdit(btn, e.slug, btn.getAttribute("data-mode"), btn.getAttribute("data-src"));
       }});
+      wireReprocess(ql, e.slug, async fin => {{
+        await fill();
+        const st = ql.querySelector('.reprostat');
+        if (st) st.textContent = fin.message || 'انجام شد';
+      }});
         ql.dataset.loaded = "1";
-      }}
+      }};
+      if (!ql.dataset.loaded) {{ await fill(); }}
       ql.style.display = "";
       ql.dataset.open = "1";
       viewLink.textContent = "بستن";
@@ -632,7 +693,7 @@ async function pollA(job) {{
   $("fillA").style.width = pct + "%";
   if (j.status === "done" || j.status === "error") {{
     $("goA").disabled = false;
-    if (j.status === "done") $("statusA").innerHTML = '<span style="color:var(--ok)">تمام شد: ' + j.count + ' پاسخ ذخیره شد</span>';
+    if (j.status === "done") $("statusA").innerHTML = '<span style="color:var(--ok)">تمام شد: ' + j.count + ' پاسخ ذخیره شد</span>' + (j.cached ? ' <span style="color:var(--mut)">— از پردازش قبلی؛ برای استخراج دوباره، «دوباره پردازش» را فعال کن</span>' : '');
     else $("statusA").innerHTML = '<span class="err">' + (j.error || "خطا") + '</span>';
     loadSheets();
     return;
@@ -663,9 +724,11 @@ async function loadSheets() {{
         viewLink.textContent = "نمایش پاسخ‌ها";
         return;
       }}
-      if (!ql.dataset.loaded) {{
+      const fill = async () => {{
         const m = await (await fetch("api/exam?slug=" + e.slug)).json();
-        ql.innerHTML = m.questions.map(q => ansCard(m, q)).join('');
+        div.querySelector(".meta").innerHTML = '— ' + m.count + ' پاسخ / ' + m.page_count + ' صفحه' +
+          (m.edited_count ? ' / <span style="color:var(--ok)">' + m.edited_count + ' ویرایش‌شده</span>' : '');
+        ql.innerHTML = m.questions.map(q => ansCard(m, q)).join('') + failedPagesHtml(m);
         renderMath(ql);
         ql.querySelectorAll('[data-full]').forEach(el => {{
           el.onclick = ev => {{ ev.preventDefault(); showLightbox(el.getAttribute('data-full')); }};
@@ -676,8 +739,14 @@ async function loadSheets() {{
         ql.querySelectorAll('.figbtn').forEach(btn => {{
           btn.onclick = () => startFigureEdit(btn, e.slug, btn.getAttribute("data-mode"), btn.getAttribute("data-src"));
         }});
+        wireReprocess(ql, e.slug, async fin => {{
+          await fill();
+          const st = ql.querySelector('.reprostat');
+          if (st) st.textContent = fin.message || 'انجام شد';
+        }});
         ql.dataset.loaded = "1";
-      }}
+      }};
+      if (!ql.dataset.loaded) {{ await fill(); }}
       ql.style.display = "";
       ql.dataset.open = "1";
       viewLink.textContent = "بستن";
@@ -898,6 +967,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urlparse(self.path)
+        if u.path == "/api/reprocess":
+            self._handle_reprocess()
+            return
         if u.path == "/api/edit":
             self._handle_edit()
             return
@@ -1090,6 +1162,40 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(e)}, 404)
             return
         self._json({"ok": True})
+
+    def _handle_reprocess(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._json({"error": "invalid json"}, 400)
+            return
+        slug = str(payload.get("slug", ""))
+        try:
+            pages = sorted({int(p) for p in (payload.get("pages") or [])})
+        except (TypeError, ValueError):
+            pages = []
+        if not slug or not pages:
+            self._json({"error": "slug و pages لازم است"}, 400)
+            return
+        job = uuid.uuid4().hex[:12]
+        with LOCK:
+            JOBS[job] = {"status": "running", "stage": "", "done": 0, "total": 0,
+                         "message": "", "file": slug}
+
+        def run():
+            try:
+                meta = qprep.reprocess_pages(STORE, slug, pages, progress=_progress(job))
+                with LOCK:
+                    JOBS[job].update(status="done", slug=slug, count=meta["count"],
+                                     suspect=meta.get("suspect_count", 0))
+            except Exception as e:  # noqa: BLE001
+                with LOCK:
+                    JOBS[job].update(status="error", error=str(e), trace=traceback.format_exc())
+
+        threading.Thread(target=run, daemon=True).start()
+        self._json({"job": job})
 
     def _handle_build(self):
         length = int(self.headers.get("Content-Length", "0"))
