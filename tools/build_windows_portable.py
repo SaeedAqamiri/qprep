@@ -45,14 +45,29 @@ SRC_DIRS = ["static", "tools"]
 START_BAT = """\
 @echo off
 chcp 65001 >nul
+title qprep server
 cd /d "%~dp0"
 set "PATH=%~dp0node;%PATH%"
 set "PYTHONDONTWRITEBYTECODE=1"
-start "qprep server" /min "python\\python.exe" "qprep_ui.py" --port 8010
-timeout /t 2 /nobreak >nul
-start "" http://127.0.0.1:8010
-echo qprep dar panjere-ye koochak-shode-ye "qprep server" ejra mishavad.
-echo Baraye tavaf: panjere-ye "qprep server" ra bebandid (ya stop.bat).
+
+echo ================================================
+echo  qprep server - http://127.0.0.1:8010
+echo  In panjere log-haye server ra neshan midahad.
+echo  Baraye tavaf: Ctrl+C ya bastan-e in panjere.
+echo ================================================
+echo.
+
+rem Baz kardan-e morurgar ba takhir, ta server forsat-e balaa amadan dashte bashad
+start "" cmd /c "timeout /t 3 /nobreak >nul & start "" http://127.0.0.1:8010"
+
+"python\\python.exe" "qprep_ui.py" --port 8010
+
+echo.
+echo ================================================
+echo  Server kharej shod (exit code: %errorlevel%).
+echo  Agar irad vojood darad, matn-e bala ra bebinid.
+echo ================================================
+pause
 """
 
 STOP_BAT = """\
@@ -128,7 +143,7 @@ def uv_cross_install(target: Path) -> None:
 def patch_pth(python_dir: Path) -> None:
     pth = next(python_dir.glob("python*._pth"))
     pth.write_text(
-        f"{pth.stem}.zip\n.\nLib/site-packages\nimport site\n",
+        f"{pth.stem}.zip\n.\n..\nLib/site-packages\nimport site\n",
         encoding="utf-8",
     )
 
