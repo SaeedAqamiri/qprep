@@ -196,7 +196,13 @@ PAGE = """<!doctype html>
     </div>
     <div id="buildQuestions"></div>
     <div class="buildbar" style="display:none" id="buildBar">
-      <b><span id="selCount">۰</span> سوال انتخاب شده</b>
+      <b><span id="selCount">۰</span> مورد انتخاب شده</b>
+      <label class="row" style="color:var(--mut); gap:4px">از شماره
+        <input id="startNum" type="number" min="1" value="1" style="width:70px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
+      </label>
+      <label class="row" style="color:var(--mut); gap:4px">تا شماره
+        <input id="endNum" type="number" min="1" value="1" readonly title="از روی تعداد انتخاب‌شده محاسبه می‌شود" style="width:70px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;opacity:.7">
+      </label>
       <input id="examTitle" placeholder="عنوان آزمون" value="آزمون" style="background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;flex:1">
       <button id="buildDocx">ساخت فایل Word</button>
     </div>
@@ -611,31 +617,50 @@ function renderMath(el) {{
 }}
 // ---- exam builder ----
 let BUILD_EXAMS = [];
+function docOrdered(qs) {{
+  return qs.map((q, i) => [q, i]).sort((A, B) => {{
+    const a = A[0], b = B[0];
+    if (a.page !== b.page) return a.page - b.page;
+    const ya = a.question_bbox ? a.question_bbox[1] : Infinity;
+    const yb = b.question_bbox ? b.question_bbox[1] : Infinity;
+    if (ya !== yb) return ya - yb;
+    const xa = a.question_bbox ? a.question_bbox[0] : 0;
+    const xb = b.question_bbox ? b.question_bbox[0] : 0;
+    if (xa !== xb) return xb - xa;
+    return A[1] - B[1];
+  }}).map(p => p[0]);
+}}
 async function loadBuildExams() {{
   const all = await (await fetch("api/exams")).json();
-  BUILD_EXAMS = all.filter(e => e.kind !== "answers");
+  BUILD_EXAMS = all.slice().sort((a, b) => (a.kind === "answers") - (b.kind === "answers"));
   const box = $("buildExams");
-  if (!BUILD_EXAMS.length) {{ box.textContent = "(هنوز آزمونی پردازش نشده)"; return; }}
+  if (!BUILD_EXAMS.length) {{ box.textContent = "(هنوز چیزی پردازش نشده)"; return; }}
   box.innerHTML = BUILD_EXAMS.map(e =>
     '<label class="row" style="gap:6px;margin-bottom:4px"><input type="checkbox" class="bexam" value="' + e.slug + '"> ' +
-    e.file + ' <span class="qmeta">(' + e.count + ' سوال)</span></label>').join('');
+    esc(e.file) + ' <span class="qmeta">(' + e.count + (e.kind === "answers" ? ' پاسخ‌نامه' : ' سوال') + ')</span></label>').join('');
 }}
 $("loadQs").onclick = async () => {{
   const slugs = Array.from(document.querySelectorAll(".bexam:checked")).map(c => c.value);
   const box = $("buildQuestions");
-  if (!slugs.length) {{ $("buildStatus").textContent = "هیچ آزمونی انتخاب نشده"; return; }}
+  if (!slugs.length) {{ $("buildStatus").textContent = "هیچ منبعی انتخاب نشده"; return; }}
   $("buildStatus").textContent = "در حال بارگذاری…";
   box.innerHTML = "";
   for (const slug of slugs) {{
     const m = await (await fetch("api/exam?slug=" + slug)).json();
     const bk = document.createElement("div");
     bk.className = "bk";
-    bk.innerHTML = '<h3>' + m.file + '</h3>' + (m.questions || []).map(q => {{
+    const isAns = m.kind === "answers";
+    const all = m.questions || [];
+    const rows = docOrdered(all).map(q => {{
+      const idx = all.indexOf(q);
       const opts = (q.options || []).map((o,i) => '(' + (i+1) + ') ' + o).join('  ');
       const fig = q.figure_image ? '<img src="' + m.base + '/' + q.figure_image + '">' : '';
-      return '<label class="qsel"><input type="checkbox" class="qpick" data-slug="' + slug + '" data-page="' + q.page + '" data-number="' + q.number + '">' +
-        '<span><span class="qmeta">سوال ' + q.number + ' (صفحه ' + (q.page+1) + ')</span><div class="qtext">' + esc(q.text) + '</div><div class="opts">' + esc(opts) + '</div>' + fig + '</span></label>';
+      const label = (isAns ? 'پاسخ ' : 'سوال ') + (q.number == null ? '—' : q.number) + ' (صفحه ' + (q.page+1) + ')';
+      const body = isAns && !q.text && !(q.options || []).length ? (q.explanation || '') : (q.text || '');
+      return '<label class="qsel"><input type="checkbox" class="qpick" data-slug="' + slug + '" data-idx="' + idx + '" data-page="' + q.page + '" data-number="' + (q.number == null ? '' : q.number) + '">' +
+        '<span><span class="qmeta">' + label + '</span><div class="qtext">' + esc(body) + '</div><div class="opts">' + esc(opts) + '</div>' + fig + '</span></label>';
     }}).join('');
+    bk.innerHTML = '<h3>' + esc(m.file) + ' <span class="qmeta">(' + (isAns ? 'پاسخ‌نامه' : 'آزمون') + ')</span></h3>' + rows;
     box.appendChild(bk);
     renderMath(bk);
   }}
@@ -646,19 +671,28 @@ $("loadQs").onclick = async () => {{
 }};
 function updateSelCount() {{
   const n = document.querySelectorAll(".qpick:checked").length;
-  $("selCount").textContent = n;
+  $("selCount").textContent = n.toLocaleString("fa-IR");
+  const start = parseInt($("startNum").value) || 1;
+  $("endNum").value = n ? start + n - 1 : start;
 }}
+$("startNum").oninput = updateSelCount;
 $("buildDocx").onclick = async () => {{
-  const picks = Array.from(document.querySelectorAll(".qpick:checked")).map(c => ({{
-    slug: c.getAttribute("data-slug"),
-    page: parseInt(c.getAttribute("data-page")),
-    number: parseInt(c.getAttribute("data-number")),
-  }}));
-  if (!picks.length) {{ $("buildStatus").textContent = "هیچ سوالی انتخاب نشده"; return; }}
-  $("buildStatus").textContent = "در حال ساخت فایل Word…";
+  const picks = Array.from(document.querySelectorAll(".qpick:checked")).map(c => {{
+    const num = c.getAttribute("data-number");
+    return {{
+      slug: c.getAttribute("data-slug"),
+      idx: parseInt(c.getAttribute("data-idx")),
+      page: parseInt(c.getAttribute("data-page")),
+      number: num === "" ? null : parseInt(num),
+    }};
+  }});
+  if (!picks.length) {{ $("buildStatus").textContent = "هیچ موردی انتخاب نشده"; return; }}
+  const start = parseInt($("startNum").value) || 1;
+  const end = start + picks.length - 1;
+  $("buildStatus").textContent = "در حال ساخت فایل Word (شماره " + start + " تا " + end + ")…";
   const title = $("examTitle").value || "آزمون";
   const r = await fetch("api/build", {{ method:"POST", headers:{{"Content-Type":"application/json"}},
-    body: JSON.stringify({{selections: picks, title}}) }});
+    body: JSON.stringify({{selections: picks, title, start: start}}) }});
   const j = await r.json();
   if (!r.ok) {{ $("buildStatus").innerHTML = '<span class="err">' + (j.error||"خطا") + '</span>'; return; }}
   $("buildStatus").innerHTML = '<a class="img" href="' + j.url + '" download>دانلود فایل Word</a>';
@@ -1210,12 +1244,17 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "no selections"}, 400)
             return
         title = str(payload.get("title") or "آزمون")
+        try:
+            start = max(1, int(payload.get("start") or 1))
+        except (TypeError, ValueError):
+            start = 1
         BUILD_DIR.mkdir(parents=True, exist_ok=True)
         name = f"exam-{uuid.uuid4().hex[:8]}.docx"
         out = BUILD_DIR / name
         try:
             import exam_builder
-            exam_builder.build_docx(STORE, selections, out, title=title)
+            exam_builder.build_docx(STORE, selections, out, title=title,
+                                    start_number=start)
         except Exception as e:  # noqa: BLE001
             self._json({"error": f"build failed: {e}"}, 500)
             return

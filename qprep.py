@@ -99,11 +99,11 @@ def load_avalai_config() -> tuple[str | None, str | None]:
     api_key = base = None
     for line in block.splitlines():
         if api_key is None:
-            m = re.search(r'apikey"?\s*[:=]\s*"?([^"\s]+)"?', line)
+            m = re.search(r'apikey"?\s*[:=]\s*"?([^"\s]+)"?', line, re.I)
             if m:
                 api_key = m.group(1)
         if base is None:
-            m = re.search(r'baseURL"?\s*[:=]\s*"?([^"\s]+)"?', line)
+            m = re.search(r'baseURL"?\s*[:=]\s*"?([^"\s]+)"?', line, re.I)
             if m:
                 base = m.group(1).rstrip("/")
     # hard guard: never fall through to another provider (e.g. z.ai)
@@ -798,6 +798,27 @@ def renumber_from_layer(recs: list[dict], layer: dict) -> list[dict]:
     return recs
 
 
+def document_order(records: list[dict]) -> list[dict]:
+    """Order records the way they appear in the PDF.
+
+    Page first, then the vertical position of the question block (top to
+    bottom, right to left). Printed question numbers are deliberately ignored:
+    exam booklets often number questions out of order, but the visual order is
+    the one the reader follows. Records without a bbox keep their relative
+    order at the end of their page (Python's sort is stable).
+    """
+    def key(rec):
+        bbox = rec.get("question_bbox")
+        if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+            try:
+                return (rec.get("page", 0), float(bbox[1]), -float(bbox[0]))
+            except (TypeError, ValueError):
+                pass
+        return (rec.get("page", 0), float("inf"), 0.0)
+
+    return sorted(records, key=key)
+
+
 def _crop_save(page_img: Path, box, out_path: Path) -> bool:
     from PIL import Image
 
@@ -966,7 +987,7 @@ def preprocess(pdf: Path, store: Path, model: str = DEFAULT_MODEL, dpi: int = DE
             all_questions.append(rec)
         pages_meta.append(pmeta)
 
-    all_questions.sort(key=lambda r: (r["page"], r["number"] or 0))
+    all_questions = document_order(all_questions)
     if is_ans and all_questions and all(r.get("number") is None for r in all_questions):
         # sheets with no printed question numbers: one block per question,
         # in document order
@@ -1067,7 +1088,7 @@ def reprocess_pages(store: Path, slug: str, pages: list[int], model: str | None 
     if is_ans and folded and all(r.get("number") is None for r in folded):
         for k, r in enumerate(folded, 1):
             r["number"] = k
-    folded.sort(key=lambda r: (r["page"], r["number"] or 0))
+    folded = document_order(folded)
 
     meta["questions"] = folded
     meta["count"] = len(folded)

@@ -98,11 +98,68 @@ def collect_latex(questions: list[dict]) -> list[str]:
     """All LaTeX snippets used by the given questions (for one batch convert)."""
     seen: list[str] = []
     for q in questions:
-        for src in [q.get("text", "")] + list(q.get("options") or []):
-            for kind, val in split_math(src):
+        sources = [q.get("text", ""), q.get("explanation", "")] + list(q.get("options") or [])
+        for src in sources:
+            for kind, val in split_math(src or ""):
                 if kind == "math":
                     seen.append(val)
     return seen
+
+
+_MISSING = float("inf")
+
+
+def _doc_key(q: dict):
+    """Sort key that follows the PDF layout, not the printed question number."""
+    bbox = q.get("question_bbox")
+    if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+        try:
+            return (q.get("page", 0), float(bbox[1]), -float(bbox[0]))
+        except (TypeError, ValueError):
+            pass
+    return (q.get("page", 0), _MISSING, 0.0)
+
+
+def resolve_selections(store: Path, selections: list[dict]) -> list[tuple[dict, Path, str]]:
+    """Resolve UI selections to (question, store_root, kind), in PDF order.
+
+    Sources keep the order in which they were selected by the user; inside each
+    source the questions are ordered by their position in the PDF (page, then
+    top-to-bottom/right-to-left), so a booklet whose printed numbers are out of
+    order still comes out in reading order.
+    """
+    metas: dict[str, dict] = {}
+    slug_order: list[str] = []
+    for sel in selections:
+        slug = sel["slug"]
+        if slug not in metas:
+            metas[slug] = json.loads((store / slug / "meta.json").read_text(encoding="utf-8"))
+            slug_order.append(slug)
+
+    out: list[tuple[dict, Path, str]] = []
+    for slug in slug_order:
+        meta = metas[slug]
+        chosen: list[dict] = []
+        for sel in selections:
+            if sel["slug"] != slug:
+                continue
+            q = None
+            idx = sel.get("idx")
+            if isinstance(idx, int) and 0 <= idx < len(meta["questions"]):
+                cand = meta["questions"][idx]
+                num_ok = sel.get("number") is None or cand.get("number") == sel.get("number")
+                if cand.get("page") == int(sel["page"]) and num_ok:
+                    q = cand
+            if q is None and sel.get("number") is not None:
+                q = next((x for x in meta["questions"]
+                          if x.get("page") == int(sel["page"]) and x.get("number") == int(sel["number"])), None)
+            if q is None:
+                raise BuildError(f"question {sel.get('number')} on page {sel.get('page')} not found in {slug}")
+            chosen.append(q)
+        chosen.sort(key=_doc_key)
+        for q in chosen:
+            out.append((q, store / slug, meta.get("kind", "exam")))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -235,28 +292,24 @@ def _strip_option_label(s: str) -> str:
 
 
 def build_docx(store: Path, selections: list[dict], out_path: Path,
-               title: str = "آزمون", font: str = "Vazirmatn") -> Path:
+               title: str = "آزمون", font: str = "Vazirmatn",
+               start_number: int = 1) -> Path:
     """Build a .docx from selections.
 
     ``selections`` is a list of ``{"slug":..., "page":int, "number":int}``.
+    Output numbering starts at ``start_number`` and follows the PDF order of
+    the selected questions; the printed numbers in the source are ignored.
     """
     _add_omml_paragraph_shim()
     from docx import Document
     from docx.shared import Pt, Cm
     from docx.enum.text import WD_ALIGN_PARAGRAPH
 
-    # resolve question records (latest meta per slug)
-    questions: list[tuple[dict, Path]] = []
-    for sel in selections:
-        meta = json.loads((store / sel["slug"] / "meta.json").read_text(encoding="utf-8"))
-        q = next((x for x in meta["questions"]
-                  if x.get("page") == int(sel["page"]) and x.get("number") == int(sel["number"])), None)
-        if q is None:
-            raise BuildError(f"question {sel.get('number')} on page {sel.get('page')} not found in {sel.get('slug')}")
-        questions.append((q, store / sel["slug"]))
+    questions = resolve_selections(store, selections)
+    start_number = max(1, int(start_number or 1))
 
     # one batch conversion of every formula
-    lats = collect_latex([q for q, _ in questions])
+    lats = collect_latex([q for q, _, _ in questions])
     omml_items = latex_to_omml_batch(lats)
     omml_by_latex = {l: o for l, o in zip(lats, omml_items) if o}
 
@@ -269,10 +322,7 @@ def build_docx(store: Path, selections: list[dict], out_path: Path,
     for run in h.runs:
         _set_run_rtl(run, font)
 
-    for idx, (q, base) in enumerate(questions, start=1):
-        # statement, prefixed by the new number (Persian digits)
-        _add_mixed_paragraph(doc, f"{_fa_digits(idx)}) {q.get('text','')}", omml_by_latex, font, size_pt=11, bold=False)
-        # figure (right after the statement, before the options)
+    def add_figure(q: dict, base: Path):
         fig = q.get("figure_image")
         if fig and (base / fig).is_file():
             par = doc.add_paragraph()
@@ -280,11 +330,29 @@ def build_docx(store: Path, selections: list[dict], out_path: Path,
             par.alignment = WD_ALIGN_PARAGRAPH.CENTER
             run = par.add_run()
             run.add_picture(str(base / fig), width=Cm(10))
-        # options, indented from the right (RTL)
-        for oi, opt in enumerate(q.get("options") or [], start=1):
-            par = _add_mixed_paragraph(doc, f"{_fa_digits(oi)}) {_strip_option_label(opt)}", omml_by_latex, font, size_pt=10)
-            par.paragraph_format.right_indent = Cm(0.6)
-            par.paragraph_format.left_indent = Cm(0)
+
+    for idx, (q, base, kind) in enumerate(questions, start=start_number):
+        label = _fa_digits(idx)
+        text = q.get("text", "") or ""
+        options = q.get("options") or []
+        explanation = q.get("explanation", "") or ""
+
+        if kind == "answers" and not text and not options:
+            # answer sheets usually store only the worked solution: the number
+            # belongs on the explanation itself
+            _add_mixed_paragraph(doc, f"{label}) {explanation}", omml_by_latex, font, size_pt=11, bold=False)
+            add_figure(q, base)
+        else:
+            # statement, prefixed by the output number (Persian digits)
+            _add_mixed_paragraph(doc, f"{label}) {text}", omml_by_latex, font, size_pt=11, bold=False)
+            add_figure(q, base)
+            # options, indented from the right (RTL)
+            for oi, opt in enumerate(options, start=1):
+                par = _add_mixed_paragraph(doc, f"{_fa_digits(oi)}) {_strip_option_label(opt)}", omml_by_latex, font, size_pt=10)
+                par.paragraph_format.right_indent = Cm(0.6)
+                par.paragraph_format.left_indent = Cm(0)
+            if kind == "answers" and explanation:
+                _add_mixed_paragraph(doc, explanation, omml_by_latex, font, size_pt=10)
         doc.add_paragraph("")  # spacer
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -297,28 +365,32 @@ def build_docx(store: Path, selections: list[dict], out_path: Path,
 # ---------------------------------------------------------------------------
 
 
-def build_html(store: Path, selections: list[dict], title: str = "آزمون") -> str:
+def build_html(store: Path, selections: list[dict], title: str = "آزمون",
+               start_number: int = 1) -> str:
     import html as _html
 
+    questions = resolve_selections(store, selections)
+    start_number = max(1, int(start_number or 1))
     rows = []
-    for idx, sel in enumerate(selections, start=1):
-        meta = json.loads((store / sel["slug"] / "meta.json").read_text(encoding="utf-8"))
-        q = next((x for x in meta["questions"]
-                  if x.get("page") == int(sel["page"]) and x.get("number") == int(sel["number"])), None)
-        if q is None:
-            continue
+    for idx, (q, base, kind) in enumerate(questions, start=start_number):
+        text = q.get("text", "") or ""
+        options = q.get("options") or []
+        explanation = q.get("explanation", "") or ""
         opts = "".join(
             f'<div class="opt">({oi}) {_html.escape(o)}</div>'
-            for oi, o in enumerate(q.get("options") or [], start=1)
+            for oi, o in enumerate(options, start=1)
         )
         fig = q.get("figure_image")
         figtag = ""
-        if fig:
-            figtag = f'<div class="figwrap"><img src="store/{sel["slug"]}/{fig}"></div>'
-        rows.append(
-            f'<div class="q"><div class="stmt">{idx}) {_html.escape(q.get("text",""))}</div>'
-            f'{opts}{figtag}</div>'
-        )
+        if fig and (base / fig).is_file():
+            figtag = f'<div class="figwrap"><img src="store/{base.name}/{fig}"></div>'
+        if kind == "answers" and not text and not options:
+            stmt = f"{idx}) {_html.escape(explanation)}"
+        else:
+            stmt = f"{idx}) {_html.escape(text)}"
+            if kind == "answers" and explanation:
+                opts += f'<div class="expl">{_html.escape(explanation)}</div>'
+        rows.append(f'<div class="q"><div class="stmt">{stmt}</div>{opts}{figtag}</div>')
     body = "\n".join(rows)
     return f"""<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
 <link rel="stylesheet" href="static/katex/katex.min.css">
