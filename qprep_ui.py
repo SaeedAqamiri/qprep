@@ -144,7 +144,7 @@ PAGE = """<!doctype html>
 <body>
 <div class="wrap">
   <h1>پیش‌پردازش آزمون‌ها</h1>
-  <p class="sub">یک فایل PDF بده تا سوال‌ها، گزینه‌ها و شکل‌ها یک‌بار استخراج و ذخیره شوند.</p>
+  <p class="sub">یک یا چند فایل PDF بده تا سوال‌ها، گزینه‌ها و شکل‌ها یک‌بار استخراج و ذخیره شوند؛ فایل‌ها به ترتیب و یکی‌یکی پردازش می‌شوند.</p>
 
   <div class="tabs">
     <button class="tab active" data-tab="prep">پیش‌پردازش</button>
@@ -155,7 +155,7 @@ PAGE = """<!doctype html>
   <div id="tab-prep" class="tabpage active">
   <div class="card">
     <form id="form" class="row">
-      <input type="file" id="pdf" accept="application/pdf" required>
+      <input type="file" id="pdf" accept="application/pdf" required multiple title="می‌توانی چند فایل را همزمان انتخاب کنی؛ یکی‌یکی پردازش می‌شوند">
       <label class="row" style="color:var(--mut); gap:6px">مدل
         <select id="model" style="background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
           {options}
@@ -211,7 +211,7 @@ PAGE = """<!doctype html>
   <div id="tab-ans" class="tabpage">
   <div class="card">
     <form id="formA" class="row">
-      <input type="file" id="pdfA" accept="application/pdf" required>
+      <input type="file" id="pdfA" accept="application/pdf" required multiple title="می‌توانی چند پاسخ‌نامه را همزمان انتخاب کنی؛ یکی‌یکی پردازش می‌شوند">
       <label class="row" style="color:var(--mut); gap:6px">مدل
         <select id="modelA" style="background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
           {ans_options}
@@ -232,7 +232,7 @@ PAGE = """<!doctype html>
       <button type="submit" id="goA">پردازش</button>
     </form>
     <div class="bar"><i id="fillA"></i></div>
-    <div class="status" id="statusA">آماده. PDF پاسخ‌نامه را بده؛ گزینهٔ صحیح، تشریحی و شکل‌ها استخراج می‌شود.</div>
+    <div class="status" id="statusA">آماده. یک یا چند PDF پاسخ‌نامه بده؛ گزینهٔ صحیح، تشریحی و شکل‌ها استخراج می‌شود.</div>
   </div>
 
   <div class="card">
@@ -248,40 +248,69 @@ PAGE = """<!doctype html>
 <script src="static/katex/contrib/mhchem.min.js"></script>
 <script>
 const $ = id => document.getElementById(id);
+async function watchJob(job, o) {{
+  for (;;) {{
+    const j = await (await fetch("api/progress?job=" + job)).json();
+    const pct = j.total ? 100 * j.done / j.total : (j.status === "done" ? 100 : 5);
+    o.fillEl.style.width = Math.round((o.base + pct / 100) / o.total * 100) + "%";
+    o.statusEl.textContent = o.tag + (j.message || j.stage || "…");
+    if (j.status === "done" || j.status === "error") return j;
+    await new Promise(r => setTimeout(r, 700));
+  }}
+}}
+
+async function runQueue(files, o) {{
+  const total = files.length;
+  const results = [];
+  for (let i = 0; i < total; i++) {{
+    const f = files[i];
+    const tag = (total > 1 ? "[" + (i + 1) + "/" + total + "] " : "") + f.name + " — ";
+    o.statusEl.textContent = tag + "آپلود…";
+    let fd;
+    try {{ fd = o.formData(f); }} catch (e) {{
+      results.push({{file: f.name, ok: false, error: String(e)}});
+      continue;
+    }}
+    let r;
+    try {{ r = await fetch("api/upload", {{ method: "POST", body: fd }}); }}
+    catch (e) {{ results.push({{file: f.name, ok: false, error: String(e)}}); continue; }}
+    if (!r.ok) {{ results.push({{file: f.name, ok: false, error: "خطای آپلود"}}); continue; }}
+    const {{ job }} = await r.json();
+    const j = await watchJob(job, {{statusEl: o.statusEl, fillEl: o.fillEl, tag: tag, base: i, total: total}});
+    results.push({{file: f.name, ok: j.status === "done", job: j}});
+  }}
+  o.goEl.disabled = false;
+  o.fillEl.style.width = "100%";
+  const okN = results.filter(x => x.ok).length;
+  const unit = o.unit || "مورد";
+  const lines = results.map(x => x.ok
+    ? '<div style="color:var(--ok)">✔ ' + esc(x.file) + ' — ' + x.job.count + ' ' + unit +
+      (x.job.suspect ? ' / <span style="color:var(--err)">' + x.job.suspect + ' مشکوک</span>' : '') +
+      (x.job.cached ? ' <span style="color:var(--mut)">(از پردازش قبلی)</span>' : '') + '</div>'
+    : '<div class="err">✘ ' + esc(x.file) + ' — ' + esc(x.error || (x.job && x.job.error) || "خطا") + '</div>');
+  o.statusEl.innerHTML = (total > 1 ? '<div style="margin-bottom:4px">' + okN + ' از ' + total + ' فایل موفق:</div>' : '') + lines.join("");
+  o.reload();
+}}
+
 $("form").addEventListener("submit", async ev => {{
   ev.preventDefault();
-  const f = $("pdf").files[0];
-  if (!f) return;
+  const files = [...$("pdf").files];
+  if (!files.length) return;
   $("go").disabled = true;
-  const fd = new FormData();
-  fd.append("pdf", f);
-  fd.append("model", $("model").value);
-  fd.append("concurrency", $("concurrency").value || "1");
-  fd.append("force", $("force").checked ? "1" : "0");
-  if ($("fromP").value) fd.append("from", $("fromP").value);
-  if ($("toP").value) fd.append("to", $("toP").value);
-  $("status").textContent = "آپلود…";
-  const r = await fetch("api/upload", {{ method: "POST", body: fd }});
-  if (!r.ok) {{ $("status").innerHTML = '<span class="err">خطای آپلود</span>'; $("go").disabled = false; return; }}
-  const {{ job }} = await r.json();
-  poll(job);
+  await runQueue(files, {{
+    statusEl: $("status"), fillEl: $("fill"), goEl: $("go"), reload: loadExams, unit: "سوال",
+    formData: f => {{
+      const fd = new FormData();
+      fd.append("pdf", f);
+      fd.append("model", $("model").value);
+      fd.append("concurrency", $("concurrency").value || "1");
+      fd.append("force", $("force").checked ? "1" : "0");
+      if ($("fromP").value) fd.append("from", $("fromP").value);
+      if ($("toP").value) fd.append("to", $("toP").value);
+      return fd;
+    }},
+  }});
 }});
-
-async function poll(job) {{
-  const r = await fetch("api/progress?job=" + job);
-  const j = await r.json();
-  $("status").textContent = j.message || j.stage || "…";
-  const pct = j.total ? Math.round(100 * j.done / j.total) : (j.status === "done" ? 100 : 5);
-  $("fill").style.width = pct + "%";
-  if (j.status === "done" || j.status === "error") {{
-    $("go").disabled = false;
-    if (j.status === "done") $("status").innerHTML = '<span style="color:var(--ok)">تمام شد: ' + j.count + ' سوال' + (j.suspect ? ' — <span style="color:var(--err)">' + j.suspect + ' مشکوک</span>' : '') + '</span>' + (j.cached ? ' <span style="color:var(--mut)">— از پردازش قبلی؛ برای استخراج دوباره، «دوباره پردازش» را فعال کن</span>' : '');
-    else $("status").innerHTML = '<span class="err">' + (j.error || "خطا") + '</span>';
-    loadExams();
-    return;
-  }}
-  setTimeout(() => poll(job), 700);
-}}
 
 function failedPagesHtml(m) {{
   const bad = (m.pages || []).filter(p => p.error || !p.count);
@@ -701,39 +730,24 @@ $("buildDocx").onclick = async () => {{
 // ---- answer sheets (پاسخ‌نامه) ----
 $("formA").addEventListener("submit", async ev => {{
   ev.preventDefault();
-  const f = $("pdfA").files[0];
-  if (!f) return;
+  const files = [...$("pdfA").files];
+  if (!files.length) return;
   $("goA").disabled = true;
-  const fd = new FormData();
-  fd.append("pdf", f);
-  fd.append("model", $("modelA").value);
-  fd.append("concurrency", $("concurrencyA").value || "1");
-  fd.append("force", $("forceA").checked ? "1" : "0");
-  fd.append("kind", "answers");
-  if ($("fromA").value) fd.append("from", $("fromA").value);
-  if ($("toA").value) fd.append("to", $("toA").value);
-  $("statusA").textContent = "آپلود…";
-  const r = await fetch("api/upload", {{ method: "POST", body: fd }});
-  if (!r.ok) {{ $("statusA").innerHTML = '<span class="err">خطای آپلود</span>'; $("goA").disabled = false; return; }}
-  const {{ job }} = await r.json();
-  pollA(job);
+  await runQueue(files, {{
+    statusEl: $("statusA"), fillEl: $("fillA"), goEl: $("goA"), reload: loadSheets, unit: "پاسخ",
+    formData: f => {{
+      const fd = new FormData();
+      fd.append("pdf", f);
+      fd.append("model", $("modelA").value);
+      fd.append("concurrency", $("concurrencyA").value || "1");
+      fd.append("force", $("forceA").checked ? "1" : "0");
+      fd.append("kind", "answers");
+      if ($("fromA").value) fd.append("from", $("fromA").value);
+      if ($("toA").value) fd.append("to", $("toA").value);
+      return fd;
+    }},
+  }});
 }});
-
-async function pollA(job) {{
-  const r = await fetch("api/progress?job=" + job);
-  const j = await r.json();
-  $("statusA").textContent = j.message || j.stage || "…";
-  const pct = j.total ? Math.round(100 * j.done / j.total) : (j.status === "done" ? 100 : 5);
-  $("fillA").style.width = pct + "%";
-  if (j.status === "done" || j.status === "error") {{
-    $("goA").disabled = false;
-    if (j.status === "done") $("statusA").innerHTML = '<span style="color:var(--ok)">تمام شد: ' + j.count + ' پاسخ ذخیره شد</span>' + (j.cached ? ' <span style="color:var(--mut)">— از پردازش قبلی؛ برای استخراج دوباره، «دوباره پردازش» را فعال کن</span>' : '');
-    else $("statusA").innerHTML = '<span class="err">' + (j.error || "خطا") + '</span>';
-    loadSheets();
-    return;
-  }}
-  setTimeout(() => pollA(job), 700);
-}}
 
 async function loadSheets() {{
   const exams = await (await fetch("api/exams")).json();
