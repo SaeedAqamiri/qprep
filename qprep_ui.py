@@ -80,6 +80,11 @@ PAGE = """<!doctype html>
   .bar {{ height:10px; background:#242833; border-radius:6px; overflow:hidden; margin-top:12px; }}
   .bar > i {{ display:block; height:100%; width:0; background:var(--acc); transition:width .3s; }}
   .status {{ color:var(--mut); margin-top:8px; min-height:22px; }}
+  .fileranges {{ display:grid; gap:6px; margin-top:12px; }}
+  .frange {{ display:flex; gap:10px; align-items:center; flex-wrap:wrap; background:#0f1115; border:1px solid var(--line); border-radius:8px; padding:6px 10px; }}
+  .frange .fname {{ flex:1; color:var(--mut); font-size:13px; overflow-wrap:anywhere; }}
+  .frange label {{ color:var(--mut); font-size:13px; display:flex; gap:4px; align-items:center; }}
+  .frange input {{ width:70px; background:#0f1115; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 8px; }}
   .exam {{ border-top:1px solid var(--line); padding:12px 0; }}
   .exam:first-child {{ border-top:0; }}
   .exam b {{ font-size:16px; }}
@@ -164,17 +169,12 @@ PAGE = """<!doctype html>
       <label class="row" style="color:var(--mut); gap:6px">موازی
         <input id="concurrency" type="number" min="1" max="16" value="{concurrency}" style="width:64px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
       </label>
-      <label class="row" style="color:var(--mut); gap:6px">از صفحه
-        <input id="fromP" type="number" min="1" placeholder="اول" style="width:70px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
-      </label>
-      <label class="row" style="color:var(--mut); gap:6px">تا صفحه
-        <input id="toP" type="number" min="1" placeholder="آخر" style="width:70px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
-      </label>
       <label class="row" style="color:var(--mut); gap:6px">
         <input type="checkbox" id="force"> دوباره پردازش
       </label>
       <button type="submit" id="go">پردازش</button>
     </form>
+    <div id="fileRanges" class="fileranges"></div>
     <div class="bar"><i id="fill"></i></div>
     <div class="status" id="status">آماده.</div>
   </div>
@@ -220,17 +220,12 @@ PAGE = """<!doctype html>
       <label class="row" style="color:var(--mut); gap:6px">موازی
         <input id="concurrencyA" type="number" min="1" max="16" value="{concurrency}" style="width:64px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
       </label>
-      <label class="row" style="color:var(--mut); gap:6px">از صفحه
-        <input id="fromA" type="number" min="1" placeholder="اول" style="width:70px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
-      </label>
-      <label class="row" style="color:var(--mut); gap:6px">تا صفحه
-        <input id="toA" type="number" min="1" placeholder="آخر" style="width:70px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
-      </label>
       <label class="row" style="color:var(--mut); gap:6px">
         <input type="checkbox" id="forceA"> دوباره پردازش
       </label>
       <button type="submit" id="goA">پردازش</button>
     </form>
+    <div id="fileRangesA" class="fileranges"></div>
     <div class="bar"><i id="fillA"></i></div>
     <div class="status" id="statusA">آماده. یک یا چند PDF پاسخ‌نامه بده؛ گزینهٔ صحیح، تشریحی و شکل‌ها استخراج می‌شود.</div>
   </div>
@@ -259,15 +254,34 @@ async function watchJob(job, o) {{
   }}
 }}
 
-async function runQueue(files, o) {{
-  const total = files.length;
+function renderFileRanges(input, box) {{
+  box.innerHTML = [...input.files].map((f, i) =>
+    '<div class="frange" data-i="' + i + '"><span class="fname">' + esc(f.name) + '</span>' +
+    '<label>از صفحه <input type="number" min="1" class="rfrom" placeholder="اول"></label>' +
+    '<label>تا صفحه <input type="number" min="1" class="rto" placeholder="آخر"></label></div>').join('');
+}}
+
+function fileItems(input, box) {{
+  return [...input.files].map((f, i) => {{
+    const row = box.querySelector('.frange[data-i="' + i + '"]');
+    return {{
+      file: f,
+      from: row ? row.querySelector(".rfrom").value : "",
+      to: row ? row.querySelector(".rto").value : "",
+    }};
+  }});
+}}
+
+async function runQueue(items, o) {{
+  const total = items.length;
   const results = [];
   for (let i = 0; i < total; i++) {{
-    const f = files[i];
+    const it = items[i];
+    const f = it.file;
     const tag = (total > 1 ? "[" + (i + 1) + "/" + total + "] " : "") + f.name + " — ";
     o.statusEl.textContent = tag + "آپلود…";
     let fd;
-    try {{ fd = o.formData(f); }} catch (e) {{
+    try {{ fd = o.formData(it); }} catch (e) {{
       results.push({{file: f.name, ok: false, error: String(e)}});
       continue;
     }}
@@ -292,21 +306,23 @@ async function runQueue(files, o) {{
   o.reload();
 }}
 
+$("pdf").onchange = () => renderFileRanges($("pdf"), $("fileRanges"));
+
 $("form").addEventListener("submit", async ev => {{
   ev.preventDefault();
-  const files = [...$("pdf").files];
-  if (!files.length) return;
+  const items = fileItems($("pdf"), $("fileRanges"));
+  if (!items.length) return;
   $("go").disabled = true;
-  await runQueue(files, {{
+  await runQueue(items, {{
     statusEl: $("status"), fillEl: $("fill"), goEl: $("go"), reload: loadExams, unit: "سوال",
-    formData: f => {{
+    formData: it => {{
       const fd = new FormData();
-      fd.append("pdf", f);
+      fd.append("pdf", it.file);
       fd.append("model", $("model").value);
       fd.append("concurrency", $("concurrency").value || "1");
       fd.append("force", $("force").checked ? "1" : "0");
-      if ($("fromP").value) fd.append("from", $("fromP").value);
-      if ($("toP").value) fd.append("to", $("toP").value);
+      if (it.from) fd.append("from", it.from);
+      if (it.to) fd.append("to", it.to);
       return fd;
     }},
   }});
@@ -728,22 +744,24 @@ $("buildDocx").onclick = async () => {{
   window.location = j.url;
 }};
 // ---- answer sheets (پاسخ‌نامه) ----
+$("pdfA").onchange = () => renderFileRanges($("pdfA"), $("fileRangesA"));
+
 $("formA").addEventListener("submit", async ev => {{
   ev.preventDefault();
-  const files = [...$("pdfA").files];
-  if (!files.length) return;
+  const items = fileItems($("pdfA"), $("fileRangesA"));
+  if (!items.length) return;
   $("goA").disabled = true;
-  await runQueue(files, {{
+  await runQueue(items, {{
     statusEl: $("statusA"), fillEl: $("fillA"), goEl: $("goA"), reload: loadSheets, unit: "پاسخ",
-    formData: f => {{
+    formData: it => {{
       const fd = new FormData();
-      fd.append("pdf", f);
+      fd.append("pdf", it.file);
       fd.append("model", $("modelA").value);
       fd.append("concurrency", $("concurrencyA").value || "1");
       fd.append("force", $("forceA").checked ? "1" : "0");
       fd.append("kind", "answers");
-      if ($("fromA").value) fd.append("from", $("fromA").value);
-      if ($("toA").value) fd.append("to", $("toA").value);
+      if (it.from) fd.append("from", it.from);
+      if (it.to) fd.append("to", it.to);
       return fd;
     }},
   }});
