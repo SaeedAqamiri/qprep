@@ -19,8 +19,15 @@ model calls at all.
   Option values and the numeric tokens of each question body are compared with the
   VLM output; disagreements flag the question as `suspect` with a reason. No second
   model is used, so there is no extra cost.
+- **Automatic subject/difficulty tagging** — every extracted question is tagged
+  with its school subject and one of `easy`, `medium`, `hard`, `very_hard` by the
+  LLM. Existing stores can be re-tagged from the UI.
 - **Simple web UI** — upload a PDF, watch live progress, and browse stored exams
   with question text, options and click-to-zoom figure/question images.
+- **Selective import to Seemorgh** — pick any subset of extracted questions in
+  the builder tab and push them into a Seemorgh question bank, with source
+  metadata (Konkur year, mock exam date, authored, ...) and optional answer-sheet
+  matching.
 
 ## Requirements
 
@@ -53,6 +60,18 @@ python3 qprep.py show <slug> -o prep
 python3 qprep_ui.py --port 8010
 # open http://127.0.0.1:8010
 ```
+
+### Import into Seemorgh
+
+1. In Seemorgh open **بانک سوال** and copy the **کد اتصال** (import token).
+2. In the qprep **آزمون‌ساز** tab, open **افزودن به بانک سوالات سیمرغ**.
+3. Enter the Seemorgh URL and token, load your banks, fill the source fields and
+   optionally choose an answer sheet for matching by question number.
+4. Tick the questions and click **افزودن موارد انتخاب‌شده به بانک**.
+
+The import endpoint is `POST /api/qprep/import`; banks are listed at
+`GET /api/qprep/banks?token=...`. Both are CORS-enabled so the qprep UI can run
+on a different origin.
 
 ## Store layout
 

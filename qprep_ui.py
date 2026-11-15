@@ -143,6 +143,11 @@ PAGE = """<!doctype html>
   .ans .opt.good {{ background:#1f3a2a; color:#7ee2a8; border-color:#2a5a3e; font-weight:600; }}
   .ans .exp {{ margin-top:6px; border-right:3px solid var(--acc); padding-right:10px; color:var(--fg); }}
   .ans .exp .katex {{ direction:ltr; unicode-bidi:isolate; }}
+  .smcard {{ border:1px solid var(--acc); }}
+  .smgrid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:8px; margin-top:8px; }}
+  .smgrid label {{ font-size:12px; color:var(--mut); display:block; }}
+  .smgrid input, .smgrid select {{ width:100%; background:#0f1115; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:6px 8px; }}
+  .smsg {{ font-size:13px; margin-top:8px; white-space:pre-wrap; }}
 </style>
 <link rel="stylesheet" href="static/katex/katex.min.css">
 </head>
@@ -192,6 +197,24 @@ PAGE = """<!doctype html>
       <div class="row" style="margin-top:10px">
         <button id="loadQs">نمایش سوال‌ها</button>
         <span class="status" id="buildStatus"></span>
+      </div>
+    </div>
+    <div class="card smcard">
+      <b>افزودن به بانک سوالات سیمرغ</b>
+      <div class="smgrid">
+        <label>آدرس سیمرغ<input id="smUrl" dir="ltr" value="http://127.0.0.1:3000"></label>
+        <label>کد اتصال (از صفحه بانک سوال سیمرغ)<input id="smToken" dir="ltr"></label>
+        <label>بانک مقصد<div class="row" style="gap:6px"><select id="smBank" style="flex:1"><option value="">اول کد را وارد و بانک‌ها را بگیر</option></select><button id="smLoadBanks" style="padding:6px 10px">دریافت</button></div></label>
+        <label>نوع منبع<select id="smSourceType"><option value="authored">تالیف</option><option value="konkur">کنکور سراسری</option><option value="mock">آزمون آزمایشی</option><option value="other">سایر</option></select></label>
+        <label>عنوان منبع<input id="smSourceTitle" placeholder="مثلاً کنکور سراسری تجربی ۱۳۹۸"></label>
+        <label>سال<input id="smSourceYear" dir="ltr" placeholder="۱۳۹۸"></label>
+        <label>تاریخ / نوبت<input id="smSourceDate" dir="ltr" placeholder="۱۴۰۴/۰۸/۱۶"></label>
+        <label>پاسخ‌نامه (اختیاری)<select id="smAnswer"><option value="">بدون پاسخ‌نامه</option></select></label>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button id="smImport">افزودن موارد انتخاب‌شده به بانک</button>
+        <button id="smRetag" style="background:#3a3f4b">تگ‌گذاری دوبارهٔ منابع انتخاب‌شده</button>
+        <span class="smsg" id="smStatus"></span>
       </div>
     </div>
     <div id="buildQuestions"></div>
@@ -423,7 +446,7 @@ async function loadExams() {{
         const src = '<details class="srcwrap"><summary>LaTeX</summary><div class="mathsrc">' + esc(q.text) + (q.options && q.options.length ? '\\n' + esc(q.options.map((o,i)=>'('+(i+1)+') '+o).join('\\n')) : '') + '</div></details>';
         const raw = encodeURIComponent(JSON.stringify({{text: q.text, options: q.options || []}}));
         return '<div class="q" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + raw + '">' +
-          '<div class="qhead"><span class="num">سوال ' + q.number + '</span> (صفحه ' + (q.page+1) + ')' + flag + edited + figsaved + btn + figbtn + pagebtn + '</div>' +
+          '<div class="qhead"><span class="num">سوال ' + q.number + '</span> (صفحه ' + (q.page+1) + ')' + tagBadges(q) + flag + edited + figsaved + btn + figbtn + pagebtn + '</div>' +
           '<div class="qbody"><div class="qtext">' + esc(q.text) + '</div><div class="opts">' + esc(opts) + '</div></div>' + src + fig + full + pagefull + warn + '</div>';
       }}).join('') + failedPagesHtml(m);
       renderMath(ql);
@@ -506,6 +529,13 @@ function startEdit(btn, slug, base) {{
 }}
 
 function esc(s) {{ return (s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }}
+function diffFa(d) {{ return ({{easy:"آسان",medium:"متوسط",hard:"سخت",very_hard:"خیلی سخت"}})[d] || d || ""; }}
+function tagBadges(q) {{
+  const out = [];
+  if (q.subject) out.push('<span class="badge">' + esc(q.subject) + '</span>');
+  if (q.difficulty) out.push('<span class="badge off">' + esc(diffFa(q.difficulty)) + '</span>');
+  return out.length ? ' ' + out.join(' ') : '';
+}}
 
 function startFigureEdit(btn, slug, mode, src) {{
   const card = btn.closest(".q");
@@ -662,6 +692,7 @@ function renderMath(el) {{
 }}
 // ---- exam builder ----
 let BUILD_EXAMS = [];
+let BUILD_METAS = {{}};
 function docOrdered(qs) {{
   return qs.map((q, i) => [q, i]).sort((A, B) => {{
     const a = A[0], b = B[0];
@@ -683,6 +714,9 @@ async function loadBuildExams() {{
   box.innerHTML = BUILD_EXAMS.map(e =>
     '<label class="row" style="gap:6px;margin-bottom:4px"><input type="checkbox" class="bexam" value="' + e.slug + '"> ' +
     esc(e.file) + ' <span class="qmeta">(' + e.count + (e.kind === "answers" ? ' پاسخ‌نامه' : ' سوال') + ')</span></label>').join('');
+  const ansSel = $("smAnswer");
+  ansSel.innerHTML = '<option value="">بدون پاسخ‌نامه</option>' + BUILD_EXAMS.filter(e => e.kind === "answers")
+    .map(e => '<option value="' + e.slug + '">' + esc(e.file) + '</option>').join('');
 }}
 $("loadQs").onclick = async () => {{
   const slugs = Array.from(document.querySelectorAll(".bexam:checked")).map(c => c.value);
@@ -692,6 +726,7 @@ $("loadQs").onclick = async () => {{
   box.innerHTML = "";
   for (const slug of slugs) {{
     const m = await (await fetch("api/exam?slug=" + slug)).json();
+    BUILD_METAS[slug] = m;
     const bk = document.createElement("div");
     bk.className = "bk";
     const isAns = m.kind === "answers";
@@ -700,7 +735,7 @@ $("loadQs").onclick = async () => {{
       const idx = all.indexOf(q);
       const opts = (q.options || []).map((o,i) => '(' + (i+1) + ') ' + o).join('  ');
       const fig = q.figure_image ? '<img src="' + m.base + '/' + q.figure_image + '">' : '';
-      const label = (isAns ? 'پاسخ ' : 'سوال ') + (q.number == null ? '—' : q.number) + ' (صفحه ' + (q.page+1) + ')';
+      const label = (isAns ? 'پاسخ ' : 'سوال ') + (q.number == null ? '—' : q.number) + ' (صفحه ' + (q.page+1) + ')' + tagBadges(q);
       const body = isAns && !q.text && !(q.options || []).length ? (q.explanation || '') : (q.text || '');
       return '<label class="qsel"><input type="checkbox" class="qpick" data-slug="' + slug + '" data-idx="' + idx + '" data-page="' + q.page + '" data-number="' + (q.number == null ? '' : q.number) + '">' +
         '<span><span class="qmeta">' + label + '</span><div class="qtext">' + esc(body) + '</div><div class="opts">' + esc(opts) + '</div>' + fig + '</span></label>';
@@ -847,7 +882,7 @@ function ansCard(m, q) {{
   const pagebtn = q.has_figure ? '<button class="figbtn" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + m.base + '/' + q.page_image + '" data-mode="page">از روی صفحه</button>' : '';
   const raw = encodeURIComponent(JSON.stringify({{text: q.text || "", options: q.options || [], explanation: q.explanation || "", correct: q.correct || null}}));
   return '<div class="q ans" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + raw + '">' +
-    '<div class="qhead"><span class="num">پاسخ ' + q.number + '</span> (صفحه ' + (q.page+1) + ') ' + corr + edited + btn + figbtn + pagebtn + '</div>' +
+    '<div class="qhead"><span class="num">پاسخ ' + q.number + '</span> (صفحه ' + (q.page+1) + ') ' + tagBadges(q) + corr + edited + btn + figbtn + pagebtn + '</div>' +
     stmt + optsHtml + exp + fig + full + pagefull + '</div>';
 }}
 
@@ -916,6 +951,131 @@ function startAnsEdit(btn, slug) {{
     }}
   }};
 }}
+
+// ---- Seemorgh import ----
+function smBase() {{
+  return ($("smUrl").value || "").trim().replace(/\\/+$/, "");
+}}
+$("smLoadBanks").onclick = async () => {{
+  const base = smBase();
+  const token = $("smToken").value.trim();
+  const st = $("smStatus");
+  if (!base || !token) {{ st.innerHTML = '<span class="err">آدرس سیمرغ و کد اتصال لازم است</span>'; return; }}
+  st.textContent = "در حال دریافت بانک‌ها…";
+  try {{
+    const r = await fetch(base + "/api/qprep/banks?token=" + encodeURIComponent(token));
+    const j = await r.json();
+    if (!r.ok || !j.ok) throw new Error(j.error || "خطا");
+    const sel = $("smBank");
+    sel.innerHTML = (j.banks || []).map(b =>
+      '<option value="' + b.id + '">' + esc(b.title) + ' (' + b.total + ' سوال)</option>').join('') ||
+      '<option value="">بانکی پیدا نشد؛ اول در سیمرغ بسازید</option>';
+    st.innerHTML = '<span style="color:var(--ok)">' +
+      (j.banks || []).length + ' بانک برای ' + esc(j.owner || "") + ' دریافت شد</span>';
+  }} catch (e) {{
+    st.innerHTML = '<span class="err">خطا: ' + esc(e.message || e) + '</span>';
+  }}
+}};
+
+async function smAnswerMap() {{
+  const slug = $("smAnswer").value;
+  if (!slug) return {{}};
+  const m = BUILD_METAS[slug] || await (await fetch("api/exam?slug=" + slug)).json();
+  BUILD_METAS[slug] = m;
+  const map = {{}};
+  for (const q of (m.questions || [])) {{
+    if (q.number == null) continue;
+    map[String(q.number)] = q;
+  }}
+  return map;
+}}
+
+$("smImport").onclick = async () => {{
+  const base = smBase();
+  const token = $("smToken").value.trim();
+  const bankId = $("smBank").value;
+  const st = $("smStatus");
+  if (!base || !token || !bankId) {{
+    st.innerHTML = '<span class="err">آدرس، کد اتصال و بانک مقصد را کامل کنید</span>';
+    return;
+  }}
+  const picks = Array.from(document.querySelectorAll(".qpick:checked")).map(c => ({{
+    slug: c.getAttribute("data-slug"),
+    idx: parseInt(c.getAttribute("data-idx")),
+    page: parseInt(c.getAttribute("data-page")),
+    number: c.getAttribute("data-number") === "" ? null : parseInt(c.getAttribute("data-number")),
+  }}));
+  if (!picks.length) {{ st.innerHTML = '<span class="err">هیچ سوالی انتخاب نشده است</span>'; return; }}
+
+  st.textContent = "در حال آماده‌سازی…";
+  const answers = await smAnswerMap();
+  const questions = [];
+  for (const pick of picks) {{
+    const m = BUILD_METAS[pick.slug] || await (await fetch("api/exam?slug=" + pick.slug)).json();
+    BUILD_METAS[pick.slug] = m;
+    const q = (m.questions || [])[pick.idx];
+    if (!q) continue;
+    const ans = pick.number == null ? null : answers[String(pick.number)];
+    const body = (q.text || "").trim() || (ans && ans.text ? ans.text : "") || (q.explanation || "");
+    if (!body) continue;
+    questions.push({{
+      body,
+      options: (q.options && q.options.length ? q.options : (ans && ans.options) || []),
+      correct: (ans && ans.correct) || q.correct || null,
+      explanation: (ans && ans.explanation) || q.explanation || "",
+      subject: q.subject || "",
+      difficulty: q.difficulty || "medium",
+      topic: "",
+      score: 1,
+      tags: "qprep",
+      externalKey: "qprep:" + pick.slug + ":" + pick.page + ":" + (pick.number == null ? pick.idx : pick.number),
+      sourceRef: "صفحه " + (pick.page + 1) + (pick.number == null ? "" : " / سوال " + pick.number),
+    }});
+  }}
+  if (!questions.length) {{ st.innerHTML = '<span class="err">سوال قابل‌افزودنی پیدا نشد</span>'; return; }}
+
+  st.textContent = "در حال ارسال " + questions.length + " سوال به سیمرغ…";
+  try {{
+    const r = await fetch(base + "/api/qprep/import", {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify({{
+        token, bankId, questions,
+        source: {{
+          type: $("smSourceType").value,
+          title: $("smSourceTitle").value.trim(),
+          year: $("smSourceYear").value.trim(),
+          date: $("smSourceDate").value.trim(),
+        }},
+      }}),
+    }});
+    const j = await r.json();
+    if (!r.ok || !j.ok) throw new Error(j.error || "خطا");
+    let msg = '<span style="color:var(--ok)">' + j.imported + ' سوال به «' + esc(j.bank.title) + '» افزوده شد</span>';
+    if (j.skipped) msg += ' <span class="qmeta">/ ' + j.skipped + ' تکراری رد شد</span>';
+    if (j.errors && j.errors.length) msg += '<div class="err">' + j.errors.map(esc).join('<br>') + '</div>';
+    if (j.createdSubjects && j.createdSubjects.length) msg += '<div class="qmeta">درس‌های ساخته‌شده: ' + esc(j.createdSubjects.join("، ")) + '</div>';
+    st.innerHTML = msg;
+  }} catch (e) {{
+    st.innerHTML = '<span class="err">خطا: ' + esc(e.message || e) + '</span>';
+  }}
+}};
+
+$("smRetag").onclick = async () => {{
+  const slugs = Array.from(document.querySelectorAll(".bexam:checked")).map(c => c.value);
+  const st = $("smStatus");
+  if (!slugs.length) {{ st.innerHTML = '<span class="err">اول منابع را در بالا تیک بزنید</span>'; return; }}
+  st.textContent = "در حال تگ‌گذاری…";
+  try {{
+    const r = await fetch("api/retag", {{ method: "POST", headers: {{ "Content-Type": "application/json" }}, body: JSON.stringify({{ slugs }}) }});
+    const j = await r.json();
+    if (!r.ok || j.error) throw new Error(j.error || "خطا");
+    st.innerHTML = '<span style="color:var(--ok)">تگ‌گذاری انجام شد؛ صفحه را برای دیدن تگ‌ها دوباره باز کنید</span>';
+    BUILD_METAS = {{}};
+  }} catch (e) {{
+    st.innerHTML = '<span class="err">خطا: ' + esc(e.message || e) + '</span>';
+  }}
+}};
 
 loadExams();
 
@@ -1050,6 +1210,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if u.path == "/api/figure-image":
             self._handle_figure_image()
+            return
+        if u.path == "/api/retag":
+            self._handle_retag()
             return
         if u.path == "/api/build":
             self._handle_build()
@@ -1262,6 +1425,31 @@ class Handler(BaseHTTPRequestHandler):
 
         threading.Thread(target=run, daemon=True).start()
         self._json({"job": job})
+
+    def _handle_retag(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._json({"error": "invalid json"}, 400)
+            return
+        slugs = payload.get("slugs") or []
+        if not isinstance(slugs, list) or not slugs:
+            self._json({"error": "slugs لازم است"}, 400)
+            return
+        tagged = {}
+        try:
+            for slug in slugs:
+                meta = qprep.retag_exam(STORE, str(slug))
+                tagged[str(slug)] = meta.get("tagged_count", 0)
+        except qprep.QPrepError as e:
+            self._json({"error": str(e)}, 404)
+            return
+        except Exception as e:  # noqa: BLE001
+            self._json({"error": str(e)}, 500)
+            return
+        self._json({"ok": True, "tagged": tagged})
 
     def _handle_build(self):
         length = int(self.headers.get("Content-Length", "0"))

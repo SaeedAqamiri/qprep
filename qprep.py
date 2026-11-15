@@ -49,6 +49,19 @@ REQUEST_TIMEOUT = int(os.environ.get("QPREP_TIMEOUT", "120"))
 MAX_ATTEMPTS = int(os.environ.get("QPREP_ATTEMPTS", "2"))
 DEFAULT_CONCURRENCY = int(os.environ.get("QPREP_CONCURRENCY", "4"))
 API_TXT = Path.home() / "api.txt"
+
+TAG_SUBJECTS = [
+    "ریاضی", "حسابان", "هندسه", "آمار و احتمال", "فیزیک", "شیمی",
+    "زیست‌شناسی", "ادبیات فارسی", "عربی", "زبان انگلیسی", "دین و زندگی",
+    "زمین‌شناسی", "اقتصاد", "تاریخ", "جغرافیا", "فلسفه", "منطق", "روان‌شناسی",
+]
+DIFFICULTY_LEVELS = ["easy", "medium", "hard", "very_hard"]
+DIFFICULTY_LABELS = {
+    "آسان": "easy", "easy": "easy",
+    "متوسط": "medium", "medium": "medium",
+    "سخت": "hard", "hard": "hard",
+    "خیلی سخت": "very_hard", "very_hard": "very_hard", "very hard": "very_hard",
+}
 LOCAL_API_TXT = Path(__file__).resolve().parent / "api.txt"  # e.g. next to start.bat
 AVALAI_BASE_URL = "https://api.avalai.ir/v1"
 
@@ -181,22 +194,153 @@ def vlm_json(image_path: Path, prompt: str, model: str, timeout: int = REQUEST_T
     raise QPrepError(f"vision request failed: {last_err}")
 
 
+def chat_json(prompt: str, model: str, timeout: int = REQUEST_TIMEOUT) -> str:
+    """Send a text-only prompt to the OpenAI-compatible endpoint."""
+    api_key, base = _api_key_base()
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0,
+    }
+    req = urllib.request.Request(
+        base + "/chat/completions",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+    )
+    last_err: Exception | None = None
+    import time as _time
+
+    for attempt in range(max(1, MAX_ATTEMPTS)):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            return data["choices"][0]["message"]["content"]
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code in (429, 500, 502, 503, 504) and attempt + 1 < max(1, MAX_ATTEMPTS):
+                _time.sleep(min(2 ** attempt * 2, 15))
+                continue
+            raise QPrepError(f"tag request failed ({e.code}): {e.read().decode('utf-8', 'ignore')[:200]}")
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            if attempt + 1 < max(1, MAX_ATTEMPTS):
+                _time.sleep(min(2 ** attempt * 2, 15))
+                continue
+    raise QPrepError(f"tag request failed: {last_err}")
+
+
+def normalize_subject(value) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    compact = text.replace("‌", "").replace(" ", "")
+    for subject in TAG_SUBJECTS:
+        if subject.replace("‌", "").replace(" ", "") == compact:
+            return subject
+    aliases = {
+        "زیست": "زیست‌شناسی",
+        "زیست شناسی": "زیست‌شناسی",
+        "دینی": "دین و زندگی",
+        "دین": "دین و زندگی",
+        "زبان": "زبان انگلیسی",
+        "ادبیات": "ادبیات فارسی",
+        "ریاضیات": "ریاضی",
+        "حساب": "حسابان",
+    }
+    return aliases.get(text, text)
+
+
+def normalize_difficulty(value) -> str:
+    text = str(value or "").strip().lower()
+    return DIFFICULTY_LABELS.get(text, "medium" if text else "")
+
+
+TAG_PROMPT = """این سوال‌های یک آزمون فارسی را دسته‌بندی کن. برای هر سوال فقط درس و سطح سختی را بده، JSON:
+{"tags":[{"index":0,"subject":"زیست‌شناسی","difficulty":"medium"}]}
+
+قواعد:
+۱) subject فقط یکی از این‌ها: {subjects}
+۲) difficulty فقط یکی از: easy (آسان), medium (متوسط), hard (سخت), very_hard (خیلی سخت)
+۳) index همان شمارهٔ ترتیب سوال در ورودی است.
+۴) بدون توضیح، فقط JSON.
+
+سوال‌ها:
+{questions}"""
+
+
+def tag_questions(records: list[dict], model: str, progress=None) -> None:
+    """Fill missing subject/difficulty tags on extracted question records."""
+    pending = [r for r in records if not r.get("subject") or not r.get("difficulty")]
+    if not pending:
+        return
+    chunk = 25
+    for start in range(0, len(pending), chunk):
+        batch = pending[start:start + chunk]
+        lines = []
+        for i, rec in enumerate(batch):
+            options = " | ".join(str(o) for o in (rec.get("options") or []))
+            lines.append(f"[{i}] {rec.get('text', '')}\nگزینه‌ها: {options}")
+        prompt = TAG_PROMPT.replace("{subjects}", "، ".join(TAG_SUBJECTS)).replace("{questions}", "\n\n".join(lines))
+        try:
+            reply = chat_json(prompt, model)
+            data = json.loads(re.sub(r"^```(?:json)?|```$", "", reply.strip(), flags=re.M).strip())
+            tags = data.get("tags", []) if isinstance(data, dict) else []
+        except Exception:  # noqa: BLE001 - tagging must never break extraction
+            continue
+        for item in tags:
+            if not isinstance(item, dict):
+                continue
+            try:
+                idx = int(item.get("index"))
+            except (TypeError, ValueError):
+                continue
+            if 0 <= idx < len(batch):
+                subject = normalize_subject(item.get("subject"))
+                difficulty = normalize_difficulty(item.get("difficulty"))
+                if subject and not batch[idx].get("subject"):
+                    batch[idx]["subject"] = subject
+                if difficulty and not batch[idx].get("difficulty"):
+                    batch[idx]["difficulty"] = difficulty
+        if progress:
+            progress("tag", min(start + chunk, len(pending)), len(pending), "تگ‌گذاری سوال‌ها…")
+
+
+def retag_exam(store: Path, slug: str, model: str | None = None) -> dict:
+    """Re-run subject/difficulty tagging on every question of a stored exam."""
+    meta = load_meta(store, slug)
+    model = model or meta.get("model") or DEFAULT_MODEL
+    for rec in meta.get("questions", []):
+        rec.pop("subject", None)
+        rec.pop("difficulty", None)
+    tag_questions(meta.get("questions", []), model)
+    meta["tagged_count"] = sum(1 for r in meta.get("questions", []) if r.get("subject"))
+    (store / slug / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    _update_index(store, meta)
+    return meta
+
+
 # ---------------------------------------------------------------------------
 # page rendering
 # ---------------------------------------------------------------------------
 
 
+PYMUPDF_ERROR = ""  # why pymupdf is unavailable (set by _pymupdf)
+
+
 def _pymupdf():
     """Return the pymupdf module (or fitz), or None if unavailable."""
+    global PYMUPDF_ERROR
     try:
         import pymupdf
         return pymupdf
-    except ImportError:
-        try:
-            import fitz
-            return fitz
-        except ImportError:
-            return None
+    except ImportError as e:
+        PYMUPDF_ERROR = str(e)
+    try:
+        import fitz
+        return fitz
+    except ImportError as e:
+        PYMUPDF_ERROR = str(e)
+        return None
 
 
 def render_pages(pdf: Path, pages_dir: Path, dpi: int,
@@ -233,7 +377,10 @@ def render_pages(pdf: Path, pages_dir: Path, dpi: int,
     # fallback: PyMuPDF rasterization (used when poppler-utils is absent)
     pm = _pymupdf()
     if pm is None:
-        raise QPrepError("need pdftoppm (poppler-utils) or the pymupdf package to render pages")
+        detail = f" (import failed: {PYMUPDF_ERROR})" if PYMUPDF_ERROR else ""
+        raise QPrepError(
+            "need pdftoppm (poppler-utils) or the pymupdf package to render pages" + detail
+        )
     doc = pm.open(pdf)
     try:
         indices = range((first or 1) - 1, min(last or doc.page_count, doc.page_count))
@@ -460,7 +607,7 @@ def cross_check(rec: dict, layer: dict) -> list[str]:
 # ---------------------------------------------------------------------------
 
 PAGE_PROMPT = """این تصویر یک صفحه از یک آزمون فارسی است. همهٔ سوال‌های آن را استخراج کن، فقط JSON:
-{"questions":[{"number":101,"text":"صورت کامل سوال","options":["گزینه۱","گزینه۲","گزینه۳","گزینه۴"],"has_figure":true,"question_bbox":[0.05,0.10,0.95,0.30],"figure_bbox":[0.10,0.15,0.40,0.28]}]}
+{"questions":[{"number":101,"text":"صورت کامل سوال","options":["گزینه۱","گزینه۲","گزینه۳","گزینه۴"],"subject":"زیست‌شناسی","difficulty":"medium","has_figure":true,"question_bbox":[0.05,0.10,0.95,0.30],"figure_bbox":[0.10,0.15,0.40,0.28]}]}
 
 قواعد:
 ۱) شمارهٔ سوال را دقیقاً همان‌طور که چاپ شده بخوان:
@@ -470,7 +617,9 @@ PAGE_PROMPT = """این تصویر یک صفحه از یک آزمون فارسی
 ۳) مختصات bbox را همیشه نرمال‌شده بین ۰ و ۱ بده (۰=چپ/بالا، ۱=راست/پایین). هرگز مختصات پیکسلی نده. مثال درست: [0.1, 0.2, 0.5, 0.4].
 ۴) اگر سوالی شکل/نمودار دارد، حتماً has_figure را true بگذار و figure_bbox دقیقاً دور همان شکل باشد (شامل شکل و محورها، بدون متن سوال). اگر شکل ندارد، has_figure=false و figure_bbox=null.
 ۵) question_bbox دور کل سوال (شماره + صورت + گزینه‌ها + شکل).
-۶) صفحهٔ بدون سوال: {"questions":[]}.
+۶) subject را از میان این درس‌ها انتخاب کن: {subjects}.
+۷) difficulty را فقط یکی از این چهار سطح بنویس: easy (آسان)، medium (متوسط)، hard (سخت)، very_hard (خیلی سخت).
+۸) صفحهٔ بدون سوال: {"questions":[]}.
 
 بدون توضیح، بدون فرایند فکر، فقط JSON."""
 
@@ -620,7 +769,7 @@ def normalize_bbox(bbox, w: int, h: int, pad_frac: float = 0.02) -> tuple[int, i
 
 def extract_page(page_img: Path, model: str, raw_dir: Path) -> list[dict]:
     """Return the list of question dicts found on one page image."""
-    reply = vlm_json(page_img, PAGE_PROMPT, model)
+    reply = vlm_json(page_img, PAGE_PROMPT.replace("{subjects}", "، ".join(TAG_SUBJECTS)), model)
     raw_dir.mkdir(parents=True, exist_ok=True)
     raw_dir.joinpath(page_img.stem + ".json").write_text(reply, encoding="utf-8")
 
@@ -655,6 +804,8 @@ def extract_page(page_img: Path, model: str, raw_dir: Path) -> list[dict]:
             "page": page_no,
             "text": str(q.get("text", "")).strip(),
             "options": [str(o).strip() for o in (q.get("options") or [])],
+            "subject": normalize_subject(q.get("subject")),
+            "difficulty": normalize_difficulty(q.get("difficulty")),
             "has_figure": bool(q.get("has_figure")),
             "question_bbox": q.get("question_bbox"),
             "figure_bbox": q.get("figure_bbox"),
@@ -988,6 +1139,10 @@ def preprocess(pdf: Path, store: Path, model: str = DEFAULT_MODEL, dpi: int = DE
         pages_meta.append(pmeta)
 
     all_questions = document_order(all_questions)
+    if not is_ans:
+        report("tag", 0, len(all_questions), "تگ‌گذاری درسی و سطح سختی…")
+        tag_questions(all_questions, model, progress=report)
+        report("tag", len(all_questions), len(all_questions), "تگ‌گذاری انجام شد")
     if is_ans and all_questions and all(r.get("number") is None for r in all_questions):
         # sheets with no printed question numbers: one block per question,
         # in document order
@@ -1005,6 +1160,7 @@ def preprocess(pdf: Path, store: Path, model: str = DEFAULT_MODEL, dpi: int = DE
         "count": len(all_questions),
         "suspect_count": sum(1 for r in all_questions if r.get("suspect")),
         "edited_count": sum(1 for r in all_questions if r.get("edited")),
+        "tagged_count": sum(1 for r in all_questions if r.get("subject")),
         "pages": pages_meta,
         "questions": all_questions,
     }
@@ -1141,9 +1297,11 @@ def load_index(store: Path) -> list[dict]:
     if not index_path.is_file():
         return []
     try:
-        return json.loads(index_path.read_text(encoding="utf-8"))
+        index = json.loads(index_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return []
+    # drop stale entries whose store directory is gone (deleted by hand etc.)
+    return [e for e in index if (store / e.get("slug", "") / "meta.json").is_file()]
 
 
 def load_meta(store: Path, slug: str) -> dict:
