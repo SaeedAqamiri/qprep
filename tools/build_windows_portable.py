@@ -26,7 +26,7 @@ ROOT = HERE.parent
 
 PY_VER = "3.14.0"
 NODE_VER = "22.21.1"
-WHEEL_PKGS = ["pillow", "pymupdf", "python-docx"]
+WHEEL_PKGS = ["pillow", "pymupdf", "python-docx", "msvc-runtime"]
 WHEEL_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple"
 
 PY_URLS = [
@@ -95,6 +95,7 @@ qprep — نسخهٔ قابل حمل ویندوز (64 بیتی)
   * خروجی آزمون‌ها و پاسخ‌نامه‌ها در پوشهٔ prep/ کنار همین فایل‌ها ذخیره می‌شود.
   * اگر پورت 8010 اشغال بود، در start.bat عدد پورت را عوض کنید.
   * منوی مدل‌ها از بلوک VLM_Models در api.txt خوانده می‌شود.
+  * DLLهای زمان‌اجرا VC++ هم داخل باندل هستند؛ نیازی به نصب VC++ Redist نیست.
 """
 
 
@@ -161,8 +162,16 @@ def build(outdir: Path) -> Path:
         z.extractall(bundle / "python")
     patch_pth(bundle / "python")
 
-    print("[2/6] windows wheels (pillow, pymupdf)")
-    uv_cross_install(bundle / "python" / "Lib" / "site-packages")
+    print("[2/6] windows wheels (pillow, pymupdf, msvc-runtime)")
+    site = bundle / "python" / "Lib" / "site-packages"
+    uv_cross_install(site)
+    # msvc-runtime ships the VC++ runtime DLLs (msvcp140.dll & co) that
+    # pymupdf's _mupdf.pyd needs; the embeddable python only carries the
+    # vcruntime ones. Copy them next to python.exe so a fresh Windows
+    # machine works without installing the VC++ redist.
+    for sub in (site, site / "Scripts"):
+        for dll in sorted(sub.glob("*.dll")):
+            shutil.copy2(dll, bundle / "python" / dll.name)
 
     print("[3/6] node.exe")
     download(NODE_URLS, bundle / "node" / "node.exe")

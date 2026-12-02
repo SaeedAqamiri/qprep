@@ -1773,6 +1773,12 @@ function textContainer(element, targetParent, previousSibling, nextSibling, ance
   }
 
   const hasMglyphChild = element.children?.find((element) => element.name === 'mglyph')
+  if (!hasMglyphChild && element.children?.some((child) => child.type === 'tag')) {
+    // Malformed MathML (e.g. KaTeX \overset emits <mi><mover>…</mover></mi>):
+    // treat the text element as a transparent container so its element
+    // children don't end up nested inside an <m:t> text node.
+    return targetParent
+  }
   const style = getStyle(element, ancestors, previousSibling?.style)
   element.style = style // Add it to element to make it comparable
   element.hasMglyphChild = hasMglyphChild

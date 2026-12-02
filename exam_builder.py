@@ -40,15 +40,43 @@ def _node_bin() -> str:
     return shutil.which("node") or "node"
 
 
+_M_T_TAG = re.compile(r"<(/?)m:t(?:\s[^>]*)?>")
+_OMML_TAG = re.compile(r"</?(?:[mw]):[^>]*>")
+
+
 def _sanitize_omml(s: str) -> str:
-    """mathml2omml leaves raw <, >, & inside <m:t>; XML requires them escaped."""
+    """Escape raw <, >, & inside <m:t> text; XML requires them escaped.
+
+    Nesting-aware: keeps structural OMML tags intact even when they appear
+    between the m:t markers, and only escapes the loose text between them.
+    """
     import html
 
-    def fix(m):
-        inner = m.group(1).replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
-        return f'<m:t xml:space="preserve">{html.escape(inner, quote=False)}</m:t>'
+    def esc_chunk(chunk: str) -> str:
+        # escape text around structural m:/w: tags inside the chunk
+        out: list[str] = []
+        pos = 0
+        for t in _OMML_TAG.finditer(chunk):
+            out.append(html.escape(chunk[pos:t.start()], quote=False))
+            out.append(t.group(0))
+            pos = t.end()
+        out.append(html.escape(chunk[pos:], quote=False))
+        return "".join(out)
 
-    return re.sub(r'<m:t xml:space="preserve">(.*?)</m:t>', fix, s, flags=re.S)
+    parts: list[str] = []
+    pos = 0
+    depth = 0
+    for m in _M_T_TAG.finditer(s):
+        between = s[pos:m.start()]
+        if between:
+            parts.append(esc_chunk(between) if depth else between)
+        parts.append(m.group(0))
+        depth = max(0, depth + (-1 if m.group(1) else 1))
+        pos = m.end()
+    tail = s[pos:]
+    if tail:
+        parts.append(esc_chunk(tail) if depth else tail)
+    return "".join(parts)
 
 
 def latex_to_omml_batch(latex_list: list[str]) -> list[str | None]:
@@ -71,7 +99,20 @@ def latex_to_omml_batch(latex_list: list[str]) -> list[str | None]:
     except json.JSONDecodeError:
         return [None] * len(latex_list)
     items = list(items) + [None] * (len(latex_list) - len(items))
-    return [_sanitize_omml(x) if x else None for x in items[: len(latex_list)]]
+
+    def ok(x):
+        if not x:
+            return None
+        x = _sanitize_omml(x)
+        try:
+            import xml.etree.ElementTree as ET
+
+            ET.fromstring(x)
+        except ET.ParseError:
+            return None  # broken OMML -> fall back to raw latex in the docx
+        return x
+
+    return [ok(x) for x in items[: len(latex_list)]]
 
 
 # ---------------------------------------------------------------------------
