@@ -135,7 +135,10 @@ PAGE = """<!doctype html>
   .qsel input[type=checkbox] {{ margin-top:4px; }}
   .qsel .qmeta {{ color:var(--mut); font-size:12px; }}
   .qsel img {{ max-height:70px; border:1px solid var(--line); border-radius:6px; display:block; margin-top:4px; }}
-  .buildbar {{ position:sticky; bottom:0; background:var(--card); border-top:1px solid var(--line); padding:10px; display:flex; gap:10px; align-items:center; }}
+  .buildbar {{ position:sticky; bottom:0; background:var(--card); border-top:1px solid var(--line); padding:10px; display:flex; gap:10px; align-items:center; flex-wrap:wrap; }}
+  .buildbar label {{ color:var(--mut); font-size:13px; display:flex; gap:4px; align-items:center; }}
+  .pairrow {{ display:flex; gap:8px; align-items:center; flex-wrap:wrap; padding:6px 0; border-top:1px dashed var(--line); }}
+  .pairrow select {{ background:#0f1115; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 8px; max-width:100%; }}
   .badge {{ background:#1f3a2a; color:#7ee2a8; border:1px solid #2a5a3e; border-radius:6px; font-size:12px; font-weight:600; padding:2px 10px; }}
   .badge.off {{ background:#3a2f1f; color:#e2c87e; border-color:#5a4a2a; }}
   .ans .opts {{ margin-top:4px; }}
@@ -217,17 +220,26 @@ PAGE = """<!doctype html>
         <span class="smsg" id="smStatus"></span>
       </div>
     </div>
+    <div id="pairPanel" class="card" style="display:none"></div>
     <div id="buildQuestions"></div>
     <div class="buildbar" style="display:none" id="buildBar">
       <b><span id="selCount">۰</span> مورد انتخاب شده</b>
-      <label class="row" style="color:var(--mut); gap:4px">از شماره
-        <input id="startNum" type="number" min="1" value="1" style="width:70px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
+      <label>از شماره
+        <input id="startNum" type="number" min="1" value="1" style="width:64px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
       </label>
-      <label class="row" style="color:var(--mut); gap:4px">تا شماره
-        <input id="endNum" type="number" min="1" value="1" readonly title="از روی تعداد انتخاب‌شده محاسبه می‌شود" style="width:70px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;opacity:.7">
+      <label>تا شماره
+        <input id="endNum" type="number" min="1" value="1" readonly title="از روی تعداد انتخاب‌شده محاسبه می‌شود" style="width:64px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;opacity:.7">
       </label>
-      <input id="examTitle" placeholder="عنوان آزمون" value="آزمون" style="background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;flex:1">
-      <button id="buildDocx">ساخت فایل Word</button>
+      <label>نسخه‌ها
+        <input id="variantCount" type="number" min="1" max="10" value="4" style="width:56px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
+      </label>
+      <label><input type="checkbox" id="shuffleQs" checked> درهم‌ریزی سوال‌ها</label>
+      <label><input type="checkbox" id="shuffleOpts" checked> درهم‌ریزی گزینه‌ها</label>
+      <label>Seed
+        <input id="buildSeed" dir="ltr" placeholder="خودکار" style="width:90px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
+      </label>
+      <input id="examTitle" placeholder="عنوان آزمون" value="آزمون" style="background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;flex:1;min-width:140px">
+      <button id="buildDocx">ساخت آزمون‌ها</button>
     </div>
   </div><!-- /tab-build -->
 
@@ -745,19 +757,22 @@ $("loadQs").onclick = async () => {{
     renderMath(bk);
   }}
   $("buildStatus").textContent = "";
+  $("pairPanel").style.display = "none";
   $("buildBar").style.display = "flex";
   updateSelCount();
   box.querySelectorAll(".qpick").forEach(c => c.onchange = updateSelCount);
 }};
 function updateSelCount() {{
-  const n = document.querySelectorAll(".qpick:checked").length;
-  $("selCount").textContent = n.toLocaleString("fa-IR");
+  const picks = Array.from(document.querySelectorAll(".qpick:checked"));
+  const questionCount = picks.filter(c => buildItemKind(c.getAttribute("data-slug")) !== "answers").length;
+  $("selCount").textContent = picks.length.toLocaleString("fa-IR");
   const start = parseInt($("startNum").value) || 1;
-  $("endNum").value = n ? start + n - 1 : start;
+  $("endNum").value = questionCount ? start + questionCount - 1 : start;
 }}
 $("startNum").oninput = updateSelCount;
-$("buildDocx").onclick = async () => {{
-  const picks = Array.from(document.querySelectorAll(".qpick:checked")).map(c => {{
+
+function selectedPicks() {{
+  return Array.from(document.querySelectorAll(".qpick:checked")).map(c => {{
     const num = c.getAttribute("data-number");
     return {{
       slug: c.getAttribute("data-slug"),
@@ -766,17 +781,150 @@ $("buildDocx").onclick = async () => {{
       number: num === "" ? null : parseInt(num),
     }};
   }});
-  if (!picks.length) {{ $("buildStatus").textContent = "هیچ موردی انتخاب نشده"; return; }}
+}}
+function buildItemKind(slug) {{
+  const m = BUILD_METAS[slug];
+  return m ? (m.kind || "exam") : "exam";
+}}
+function buildItemInfo(slug, idx) {{
+  const m = BUILD_METAS[slug];
+  if (!m || !m.questions || idx == null) return null;
+  return m.questions[idx] || null;
+}}
+function selectedSourceSlugs() {{
+  return new Set(Array.from(document.querySelectorAll(".bexam:checked")).map(c => c.value));
+}}
+function answerPool() {{
+  const seen = {{}};
+  const out = [];
+  selectedSourceSlugs().forEach(slug => {{
+    const m = BUILD_METAS[slug];
+    if (!m || m.kind !== "answers") return;
+    (m.questions || []).forEach((q, idx) => {{
+      const id = slug + "#" + idx;
+      if (seen[id]) return;
+      seen[id] = 1;
+      out.push({{ slug: slug, idx: idx, number: q.number, page: q.page, file: m.file }});
+    }});
+  }});
+  return out;
+}}
+function questionLabel(q) {{
+  const m = BUILD_METAS[q.slug];
+  const num = q.number == null ? "—" : q.number;
+  return "سوال " + num + " — " + ((m && m.file) || q.slug);
+}}
+function computePairing(picks) {{
+  const questions = [];
+  const pickedAnswers = [];
+  picks.forEach(p => {{
+    if (buildItemKind(p.slug) === "answers") pickedAnswers.push(p);
+    else questions.push(p);
+  }});
+  const sourceAnswers = answerPool();
+  const requireAnswers = sourceAnswers.length > 0 || pickedAnswers.length > 0;
+  const ansMap = [];
+  const rows = [];
+  const pool = pickedAnswers.length ? pickedAnswers : sourceAnswers;
+  if (!requireAnswers || !questions.length) {{
+    return {{ picks: picks, questions: questions, rows: rows, ansMap: ansMap,
+             pool: sourceAnswers, requireAnswers: requireAnswers, ok: true }};
+  }}
+  const byNum = {{}};
+  pool.forEach(a => {{
+    if (a.number == null) return;
+    const k = String(a.number);
+    (byNum[k] = byNum[k] || []).push(a);
+  }});
+  const qNumCounts = {{}};
+  questions.forEach(q => {{
+    if (q.number == null) return;
+    const k = String(q.number);
+    qNumCounts[k] = (qNumCounts[k] || 0) + 1;
+  }});
+  questions.forEach(q => {{
+    const cand = (q.number != null && byNum[String(q.number)]) ? byNum[String(q.number)] : [];
+    if (q.number != null && qNumCounts[String(q.number)] > 1) {{
+      rows.push({{ q: q, cand: cand }});
+    }} else if (cand.length === 1) {{
+      ansMap.push({{ q: q.slug + "#" + q.idx, a: cand[0].slug + "#" + cand[0].idx }});
+    }} else {{
+      rows.push({{ q: q, cand: cand }});
+    }}
+  }});
+  return {{ picks: picks, questions: questions, rows: rows, ansMap: ansMap,
+           pool: sourceAnswers.length ? sourceAnswers : pool,
+           requireAnswers: requireAnswers, ok: rows.length === 0 }};
+}}
+function renderPairPanel(pairing) {{
+  const box = $("pairPanel");
+  if (!pairing.requireAnswers || pairing.ok) {{ box.style.display = "none"; return; }}
+  if (!pairing.pool.length) {{
+    box.style.display = "block";
+    box.innerHTML = '<b>جفت‌سازی پاسخ‌ها</b><div class="err">هیچ پاسخ‌نامه‌ای در منابع انتخاب‌شده پیدا نشد.</div>';
+    return;
+  }}
+  const rowsHtml = pairing.rows.map(row => {{
+    const qid = row.q.slug + "#" + row.q.idx;
+    const candidateIds = new Set((row.cand || []).map(a => a.slug + "#" + a.idx));
+    const options = ['<option value="">— انتخاب پاسخ —</option>'].concat(pairing.pool.map(a => {{
+      const id = a.slug + "#" + a.idx;
+      const label = (a.file || a.slug) + " — پاسخ " + (a.number == null ? "—" : a.number);
+      return '<option value="' + id + '"' + (candidateIds.has(id) ? ' selected' : '') + '>' + esc(label) + '</option>';
+    }})).join('');
+    return '<div class="pairrow"><span style="flex:1">' + esc(questionLabel(row.q)) +
+      '</span><select data-q="' + qid + '">' + options + '</select></div>';
+  }}).join('');
+  box.style.display = "block";
+  box.innerHTML = '<b>جفت‌سازی پاسخ‌ها</b><div class="qmeta">' + pairing.rows.length +
+    ' سوال پاسخ قطعی ندارد. برای هر کدام پاسخ را انتخاب و تأیید کن.</div>' + rowsHtml +
+    '<div class="row" style="margin-top:10px"><button id="pairConfirm">تأیید و ساخت آزمون‌ها</button></div>';
+  $("pairConfirm").onclick = () => {{
+    const map = pairing.ansMap.slice();
+    let missing = false;
+    box.querySelectorAll("select[data-q]").forEach(sel => {{
+      if (!sel.value) {{ missing = true; return; }}
+      map.push({{ q: sel.getAttribute("data-q"), a: sel.value }});
+    }});
+    if (missing) {{ $("buildStatus").innerHTML = '<span class="err">برای همهٔ سوال‌ها پاسخ انتخاب کن</span>'; return; }}
+    runBuild(pairing.picks, map);
+  }};
+}}
+async function runBuild(picks, answerMap) {{
   const start = parseInt($("startNum").value) || 1;
-  const end = start + picks.length - 1;
-  $("buildStatus").textContent = "در حال ساخت فایل Word (شماره " + start + " تا " + end + ")…";
   const title = $("examTitle").value || "آزمون";
+  const count = Math.max(1, parseInt($("variantCount").value) || 4);
+  const seedText = $("buildSeed").value.trim();
+  const payload = {{
+    selections: picks,
+    title: title,
+    start: start,
+    variants: count,
+    seed: seedText || null,
+    shuffle_questions: $("shuffleQs").checked,
+    shuffle_options: $("shuffleOpts").checked,
+    answer_map: answerMap || [],
+  }};
+  $("buildStatus").textContent = "در حال ساخت " + count + " نسخه…";
   const r = await fetch("api/build", {{ method:"POST", headers:{{"Content-Type":"application/json"}},
-    body: JSON.stringify({{selections: picks, title, start: start}}) }});
+    body: JSON.stringify(payload) }});
   const j = await r.json();
-  if (!r.ok) {{ $("buildStatus").innerHTML = '<span class="err">' + (j.error||"خطا") + '</span>'; return; }}
-  $("buildStatus").innerHTML = '<a class="img" href="' + j.url + '" download>دانلود فایل Word</a>';
+  if (!r.ok) {{
+    $("buildStatus").innerHTML = '<span class="err">' + esc(j.error || "خطا") + '</span>';
+    return;
+  }}
+  const names = (j.files || []).join("، ");
+  $("buildStatus").innerHTML = '<a class="img" href="' + j.url + '" download>دانلود بستهٔ ZIP</a>' +
+    (names ? ' <span class="qmeta">(' + esc(names) + ')</span>' : '');
   window.location = j.url;
+}}
+$("buildDocx").onclick = async () => {{
+  const picks = selectedPicks();
+  if (!picks.length) {{ $("buildStatus").textContent = "هیچ موردی انتخاب نشده"; return; }}
+  const pairing = computePairing(picks);
+  if (!pairing.ok) {{ renderPairPanel(pairing); return; }}
+  $("pairPanel").style.display = "none";
+  await runBuild(picks, pairing.ansMap);
 }};
 // ---- answer sheets (پاسخ‌نامه) ----
 $("pdfA").onchange = () => renderFileRanges($("pdfA"), $("fileRangesA"));
@@ -1468,17 +1616,56 @@ class Handler(BaseHTTPRequestHandler):
             start = max(1, int(payload.get("start") or 1))
         except (TypeError, ValueError):
             start = 1
+        try:
+            variants_count = max(1, min(10, int(payload.get("variants") or 4)))
+        except (TypeError, ValueError):
+            variants_count = 4
+        seed = payload.get("seed")
+        if seed in (None, ""):
+            seed = None
+        else:
+            try:
+                seed = int(seed)
+            except (TypeError, ValueError):
+                seed = None
+        shuffle_questions = bool(payload.get("shuffle_questions", True))
+        shuffle_options = bool(payload.get("shuffle_options", True))
+        overrides: dict[str, str | None] = {}
+        for pair in payload.get("answer_map") or []:
+            if not isinstance(pair, dict):
+                continue
+            qid = pair.get("q")
+            aid = pair.get("a")
+            if isinstance(qid, str) and qid:
+                overrides[qid] = aid if isinstance(aid, str) and aid else None
+
         BUILD_DIR.mkdir(parents=True, exist_ok=True)
-        name = f"exam-{uuid.uuid4().hex[:8]}.docx"
-        out = BUILD_DIR / name
+        token = uuid.uuid4().hex[:8]
         try:
             import exam_builder
-            exam_builder.build_docx(STORE, selections, out, title=title,
-                                    start_number=start)
+            try:
+                result = exam_builder.build_bundle(
+                    STORE, selections, BUILD_DIR / f"bundle-{token}.zip",
+                    title=title, start_number=start, count=variants_count,
+                    seed=seed, shuffle_questions=shuffle_questions,
+                    shuffle_options=shuffle_options, answer_overrides=overrides,
+                )
+            except exam_builder.NoQuestionError:
+                name = f"exam-{token}.docx"
+                exam_builder.build_docx(STORE, selections, BUILD_DIR / name,
+                                        title=title, start_number=start)
+                self._json({"ok": True, "url": f"build/{name}", "name": name,
+                            "files": [name]})
+                return
+        except exam_builder.MatchError as e:
+            self._json({"error": str(e), "issues": e.issues}, 409)
+            return
         except Exception as e:  # noqa: BLE001
             self._json({"error": f"build failed: {e}"}, 500)
             return
-        self._json({"ok": True, "url": f"build/{name}", "name": name})
+        name = result["zip"].name
+        self._json({"ok": True, "url": f"build/{name}", "name": name,
+                    "files": result["files"], "seed": result["seed"]})
 
     def _serve_file(self, path: Path):
         try:
