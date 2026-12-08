@@ -231,6 +231,9 @@ def resolve_build_items(store: Path, selections: list[dict]):
         iid = _item_id(slug, idx)
         if iid in items:
             continue
+        imgs = q.get("figure_images")
+        if not isinstance(imgs, list) or not imgs:
+            imgs = [q.get("figure_image")] if q.get("figure_image") else []
         item = {
             "id": iid,
             "slug": slug,
@@ -244,8 +247,12 @@ def resolve_build_items(store: Path, selections: list[dict]):
             "explanation": q.get("explanation", "") or "",
             "correct": q.get("correct"),
             "question_bbox": q.get("question_bbox"),
-            "figure_image": q.get("figure_image"),
+            "figure_image": imgs[0] if imgs else None,
+            "figure_images": [i for i in imgs if i],
+            "tables": list(q.get("tables") or []),
             "answer_figure_image": None,
+            "answer_figure_images": [],
+            "answer_tables": [],
             "answer_item_id": None,
             "match_status": None,
         }
@@ -325,7 +332,12 @@ def match_answers(question_items: list[dict], answer_items: list[dict],
                 q["explanation"] = matched["explanation"]
             if not q["options"] and matched.get("options"):
                 q["options"] = matched["options"]
-            q["answer_figure_image"] = matched.get("figure_image")
+            aimgs = matched.get("figure_images")
+            if not isinstance(aimgs, list) or not aimgs:
+                aimgs = [matched.get("figure_image")] if matched.get("figure_image") else []
+            q["answer_figure_image"] = aimgs[0] if aimgs else None
+            q["answer_figure_images"] = [i for i in aimgs if i]
+            q["answer_tables"] = list(matched.get("tables") or [])
             q["match_status"] = "matched"
             continue
         q["answer_item_id"] = None
@@ -543,6 +555,33 @@ def resolve_selections(store: Path, selections: list[dict]) -> list[tuple[dict, 
 # DOCX
 # ---------------------------------------------------------------------------
 
+DOCX_FONT = "Vazirmatn"
+BODY_SIZE_PT = 12
+OPTION_SIZE_PT = 12
+LINE_SPACING = 1.3
+FIGURE_CM = 5.0
+DEFAULT_STYLE = {
+    "font_size": BODY_SIZE_PT,
+    "option_size": OPTION_SIZE_PT,
+    "figure_cm": FIGURE_CM,
+    "option_cols_max": 4,
+}
+COMPACT_STYLE = {
+    "font_size": 11,
+    "option_size": 11,
+    "figure_cm": 4.0,
+    "option_cols_max": 2,
+}
+
+
+def _merge_style(style: dict | None) -> dict:
+    out = dict(DEFAULT_STYLE)
+    if style:
+        for key in out:
+            if style.get(key) is not None:
+                out[key] = style[key]
+    return out
+
 
 def _add_omml_paragraph_shim():
     """import-side helper so failures are clear."""
@@ -552,16 +591,31 @@ def _add_omml_paragraph_shim():
         raise BuildError(f"python-docx not available: {e}")
 
 
-def _set_run_rtl(run, font: str):
+def _set_run_rtl(run, font: str, size_pt: int = BODY_SIZE_PT, bold: bool = False):
+    from docx.shared import Pt
     from docx.oxml.ns import qn
     from docx.oxml import OxmlElement
+
     run.font.name = font
+    run.font.size = Pt(size_pt)
+    if bold:
+        run.bold = True
     rPr = run._element.get_or_add_rPr()
     rFonts = rPr.get_or_add_rFonts()
-    rFonts.set(qn("w:cs"), font)
-    rFonts.set(qn("w:eastAsia"), font)
-    rFonts.set(qn("w:ascii"), font)
-    rFonts.set(qn("w:hAnsi"), font)
+    for attr in ("w:cs", "w:eastAsia", "w:ascii", "w:hAnsi"):
+        rFonts.set(qn(attr), font)
+    half = str(int(round(size_pt * 2)))
+    szcs = rPr.find(qn("w:szCs"))
+    if szcs is None:
+        szcs = OxmlElement("w:szCs")
+        rPr.append(szcs)
+    szcs.set(qn("w:val"), half)
+    if bold:
+        bcs = rPr.find(qn("w:bCs"))
+        if bcs is None:
+            bcs = OxmlElement("w:bCs")
+            rPr.append(bcs)
+        bcs.set(qn("w:val"), "1")
     # mark the run right-to-left so Persian renders/aligns correctly
     rtl = rPr.find(qn("w:rtl"))
     if rtl is None:
@@ -573,20 +627,38 @@ def _set_run_rtl(run, font: str):
         rPr.append(OxmlElement("w:cs"))
 
 
-def _set_par_rtl(par, align_right=True):
+def _set_par_rtl(par, align: str = "start", keep_next: bool = True,
+                 before_pt: float | None = None, after_pt: float | None = None,
+                 line: float = LINE_SPACING):
+    """Apply the sample style: RTL, keep-with-next, compact spacing."""
+    from docx.shared import Pt
     from docx.oxml.ns import qn
     from docx.oxml import OxmlElement
-    from docx.enum.text import WD_ALIGN_PARAGRAPH
 
     pPr = par._element.get_or_add_pPr()
+    if keep_next:
+        if pPr.find(qn("w:keepNext")) is None:
+            kn = OxmlElement("w:keepNext")
+            pPr.insert(0, kn)
     bidi = pPr.find(qn("w:bidi"))
     if bidi is None:
         bidi = OxmlElement("w:bidi")
-        # bidi must come before jc in the schema; insert near the front
-        pPr.insert(0, bidi)
+        anchor = pPr.find(qn("w:keepNext"))
+        if anchor is not None:
+            anchor.addnext(bidi)
+        else:
+            pPr.insert(0, bidi)
     bidi.set(qn("w:val"), "1")
-    if align_right:
-        par.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    jc = pPr.find(qn("w:jc"))
+    if jc is None:
+        jc = OxmlElement("w:jc")
+        pPr.append(jc)
+    jc.set(qn("w:val"), align)
+    par.paragraph_format.line_spacing = line
+    if before_pt is not None:
+        par.paragraph_format.space_before = Pt(before_pt)
+    if after_pt is not None:
+        par.paragraph_format.space_after = Pt(after_pt)
 
 
 def _set_document_rtl(doc):
@@ -603,7 +675,7 @@ def _set_document_rtl(doc):
         bidi.set(qn("w:val"), "1")
 
 
-def _set_style_rtl(doc, font: str):
+def _set_style_rtl(doc, font: str, size_pt: int = BODY_SIZE_PT):
     """Set the Normal style to a right-to-left complex-script font."""
     from docx.shared import Pt
     from docx.oxml.ns import qn
@@ -611,13 +683,17 @@ def _set_style_rtl(doc, font: str):
 
     style = doc.styles["Normal"]
     style.font.name = font
-    style.font.size = Pt(11)
+    style.font.size = Pt(size_pt)
     rPr = style.element.get_or_add_rPr()
     rFonts = rPr.get_or_add_rFonts()
-    rFonts.set(qn("w:cs"), font)
-    rFonts.set(qn("w:eastAsia"), font)
-    rFonts.set(qn("w:ascii"), font)
-    rFonts.set(qn("w:hAnsi"), font)
+    for attr in ("w:cs", "w:eastAsia", "w:ascii", "w:hAnsi"):
+        rFonts.set(qn(attr), font)
+    half = str(int(round(size_pt * 2)))
+    szcs = rPr.find(qn("w:szCs"))
+    if szcs is None:
+        szcs = OxmlElement("w:szCs")
+        rPr.append(szcs)
+    szcs.set(qn("w:val"), half)
     if rPr.find(qn("w:rtl")) is None:
         rPr.append(OxmlElement("w:rtl"))
     pPr = style.element.get_or_add_pPr()
@@ -625,6 +701,9 @@ def _set_style_rtl(doc, font: str):
         b = OxmlElement("w:bidi")
         pPr.insert(0, b)
         b.set(qn("w:val"), "1")
+    style.paragraph_format.line_spacing = LINE_SPACING
+    style.paragraph_format.space_before = Pt(0)
+    style.paragraph_format.space_after = Pt(0)
 
 
 def _append_omml(par, omml_xml: str):
@@ -638,25 +717,153 @@ def _append_omml(par, omml_xml: str):
     par._element.append(el)
 
 
-def _add_mixed_paragraph(doc, text: str, omml_by_latex: dict, font: str, size_pt: int = 11, bold=False):
-    from docx.shared import Pt
-    par = doc.add_paragraph()
-    _set_par_rtl(par)
+def _bold_omml(omml: str) -> str:
+    """Make every OMML run bold (the sample bolds statement formulas too)."""
+    if not omml or "<m:oMath" not in omml:
+        return omml
+
+    def repl(m):
+        inner = m.group(1)
+        if "<m:rPr/>" in inner:
+            inner = inner.replace("<m:rPr/>", '<m:rPr><m:sty m:val="b"/></m:rPr>', 1)
+        elif "<m:rPr>" in inner:
+            if "<m:sty" not in inner:
+                inner = inner.replace("</m:rPr>", '<m:sty m:val="b"/></m:rPr>', 1)
+        else:
+            inner = '<m:rPr><m:sty m:val="b"/></m:rPr>' + inner
+        return "<m:r>" + inner + "</m:r>"
+
+    return re.sub(r"<m:r>(.*?)</m:r>", repl, omml, flags=re.S)
+
+
+_XML_BAD = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F]")
+
+
+def _xml_safe(text) -> str:
+    """Drop control characters that python-docx/lxml refuse to serialize."""
+    return _XML_BAD.sub("", str(text or ""))
+
+
+def _add_mixed_runs(par, text: str, omml_by_latex: dict, font: str,
+                    size_pt: int = BODY_SIZE_PT, bold: bool = False) -> None:
     for kind, val in split_math(text or ""):
         if kind == "text" and val:
-            run = par.add_run(val)
-            _set_run_rtl(run, font)
-            run.bold = bold
-            run.font.size = Pt(size_pt)
+            run = par.add_run(_xml_safe(val))
+            _set_run_rtl(run, font, size_pt, bold)
         elif kind == "math":
             omml = omml_by_latex.get(val)
             if omml:
-                _append_omml(par, omml)
+                _append_omml(par, _bold_omml(omml) if bold else omml)
             else:  # fallback: show the raw latex
-                run = par.add_run(f"${val}$")
-                _set_run_rtl(run, font)
-                run.font.size = Pt(size_pt)
+                run = par.add_run(_xml_safe(f"${val}$"))
+                _set_run_rtl(run, font, size_pt, bold)
+
+
+def _add_mixed_paragraph(doc, text: str, omml_by_latex: dict, font: str,
+                         size_pt: int = BODY_SIZE_PT, bold: bool = False,
+                         before_pt: float | None = None, after_pt: float | None = None,
+                         keep_next: bool = True, align: str = "start"):
+    par = doc.add_paragraph()
+    _set_par_rtl(par, align=align, keep_next=keep_next,
+                 before_pt=before_pt, after_pt=after_pt)
+    _add_mixed_runs(par, text, omml_by_latex, font, size_pt, bold)
     return par
+
+
+_CMD_RE = re.compile(r"\\[a-zA-Z]+")
+
+
+def _option_width_hint(option: str) -> int:
+    """Approximate how wide an option prints (text length + math content)."""
+
+    def math_text(m):
+        inner = m.group(1) if m.group(1) is not None else m.group(2)
+        inner = _CMD_RE.sub("", inner or "")
+        inner = inner.replace("{", "").replace("}", "").replace("\\", "")
+        return inner
+
+    plain = _MATH_SPAN.sub(math_text, option or "")
+    return len(re.sub(r"\s+", " ", plain).strip())
+
+
+def _option_grid(options: list[str], max_cols: int = 4) -> tuple[int, int]:
+    """Rows x columns for the borderless option table (4x1 / 2x2 / 1x4)."""
+    n = len(options)
+    if not n:
+        return 0, 0
+    widths = [_option_width_hint(o) + 3 for o in options]  # + "۱) " label
+    widest = max(widths)
+    if widest <= 8:
+        desired = 4
+    elif widest <= 14:
+        desired = 2
+    else:
+        desired = 1
+    cols = min(desired, n, max(1, int(max_cols)))
+    rows = (n + cols - 1) // cols
+    return rows, cols
+
+
+def _set_table_rtl(table):
+    from docx.oxml.ns import qn
+    from docx.oxml import OxmlElement
+
+    tblPr = table._tbl.tblPr
+    if tblPr.find(qn("w:bidiVisual")) is None:
+        tblPr.append(OxmlElement("w:bidiVisual"))
+
+
+def _setup_table_width(doc, table, cols: int):
+    from docx.oxml.ns import qn
+    from docx.oxml import OxmlElement
+
+    table.autofit = False
+    sec = doc.sections[0]
+    content = sec.page_width - sec.left_margin - sec.right_margin
+    col_w = int(content / cols)
+    for col in table.columns:
+        col.width = col_w
+    for row in table.rows:
+        for cell in row.cells:
+            cell.width = col_w
+    tblPr = table._tbl.tblPr
+    tblW = tblPr.find(qn("w:tblW"))
+    if tblW is None:
+        tblW = OxmlElement("w:tblW")
+        tblPr.append(tblW)
+    tblW.set(qn("w:type"), "dxa")
+    tblW.set(qn("w:w"), str(int(content / 635)))
+    layout = tblPr.find(qn("w:tblLayout"))
+    if layout is None:
+        layout = OxmlElement("w:tblLayout")
+        tblPr.append(layout)
+    layout.set(qn("w:type"), "fixed")
+
+
+def _add_options_table(doc, options: list[str], omml_by_latex: dict, font: str,
+                       size_pt: int = OPTION_SIZE_PT, max_cols: int = 4) -> None:
+    options = [o for o in (options or []) if (o or "").strip()]
+    if not options:
+        return
+    rows, cols = _option_grid(options, max_cols=max_cols)
+    table = doc.add_table(rows=rows, cols=cols)
+    _set_table_rtl(table)
+    _setup_table_width(doc, table, cols)
+    for idx, opt in enumerate(options):
+        r, c = divmod(idx, cols)
+        par = table.cell(r, c).paragraphs[0]
+        _set_par_rtl(par, align="start", keep_next=False, before_pt=0, after_pt=4)
+        _add_mixed_runs(par, f"{_fa_digits(idx + 1)}) {_strip_option_label(opt)}",
+                        omml_by_latex, font, size_pt)
+
+
+def _add_explanation(doc, text: str, omml_by_latex: dict, font: str,
+                     size_pt: int = BODY_SIZE_PT) -> None:
+    for line in (text or "").split("\n"):
+        if line.strip():
+            _add_mixed_paragraph(doc, line, omml_by_latex, font,
+                                 size_pt=size_pt, bold=False,
+                                 before_pt=None, after_pt=5)
 
 
 def _fa_digits(n) -> str:
@@ -669,44 +876,19 @@ def _strip_option_label(s: str) -> str:
 
 
 def build_docx(store: Path, selections: list[dict], out_path: Path,
-               title: str = "آزمون", font: str = "Vazirmatn",
-               start_number: int = 1) -> Path:
-    """Build a .docx from selections.
-
-    ``selections`` is a list of ``{"slug":..., "page":int, "number":int}``.
-    Output numbering starts at ``start_number`` and follows the PDF order of
-    the selected questions; the printed numbers in the source are ignored.
-    """
-    _add_omml_paragraph_shim()
-    from docx import Document
-    from docx.shared import Pt, Cm
-    from docx.enum.text import WD_ALIGN_PARAGRAPH
-
+               title: str = "آزمون", font: str = DOCX_FONT,
+               start_number: int = 1, style: dict | None = None) -> Path:
+    """Build a .docx from selections (used for answer-only selections)."""
     questions = resolve_selections(store, selections)
     start_number = max(1, int(start_number or 1))
+    st = _merge_style(style)
 
     # one batch conversion of every formula
     lats = collect_latex([q for q, _, _ in questions])
     omml_items = latex_to_omml_batch(lats)
     omml_by_latex = {l: o for l, o in zip(lats, omml_items) if o}
 
-    doc = Document()
-    _set_style_rtl(doc, font)
-    _set_document_rtl(doc)
-
-    h = doc.add_heading(title, level=1)
-    _set_par_rtl(h)
-    for run in h.runs:
-        _set_run_rtl(run, font)
-
-    def add_figure(q: dict, base: Path):
-        fig = q.get("figure_image")
-        if fig and (base / fig).is_file():
-            par = doc.add_paragraph()
-            _set_par_rtl(par, align_right=False)
-            par.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            run = par.add_run()
-            run.add_picture(str(base / fig), width=Cm(10))
+    doc = _new_doc(title, font, st)
 
     for idx, (q, base, kind) in enumerate(questions, start=start_number):
         label = _fa_digits(idx)
@@ -715,52 +897,126 @@ def build_docx(store: Path, selections: list[dict], out_path: Path,
         explanation = q.get("explanation", "") or ""
 
         if kind == "answers" and not text and not options:
-            # answer sheets usually store only the worked solution: the number
-            # belongs on the explanation itself
-            _add_mixed_paragraph(doc, f"{label}) {explanation}", omml_by_latex, font, size_pt=11, bold=False)
-            add_figure(q, base)
+            correct = q.get("correct")
+            head = f"{label}ـ پاسخ"
+            if correct is not None:
+                head += f": گزینۀ {_fa_digits(correct)}"
+            _add_mixed_paragraph(doc, head, omml_by_latex, font,
+                                 size_pt=st["font_size"], bold=True,
+                                 before_pt=5, after_pt=5)
+            _add_images(doc, base, _item_figure_images(q), st["figure_cm"])
+            _add_explanation(doc, explanation, omml_by_latex, font, st["font_size"])
+            _add_tables_docx(doc, q.get("tables"), omml_by_latex, font, st["option_size"])
+            _add_images(doc, base, _item_figure_images(q, answer=True), st["figure_cm"])
         else:
-            # statement, prefixed by the output number (Persian digits)
-            _add_mixed_paragraph(doc, f"{label}) {text}", omml_by_latex, font, size_pt=11, bold=False)
-            add_figure(q, base)
-            # options, indented from the right (RTL)
-            for oi, opt in enumerate(options, start=1):
-                par = _add_mixed_paragraph(doc, f"{_fa_digits(oi)}) {_strip_option_label(opt)}", omml_by_latex, font, size_pt=10)
-                par.paragraph_format.right_indent = Cm(0.6)
-                par.paragraph_format.left_indent = Cm(0)
-            if kind == "answers" and explanation:
-                _add_mixed_paragraph(doc, explanation, omml_by_latex, font, size_pt=10)
-        doc.add_paragraph("")  # spacer
+            _add_mixed_paragraph(doc, f"{label}ـ {text}", omml_by_latex, font,
+                                 size_pt=st["font_size"], bold=True,
+                                 before_pt=5, after_pt=10)
+            _add_images(doc, base, _item_figure_images(q), st["figure_cm"])
+            _add_tables_docx(doc, q.get("tables"), omml_by_latex, font, st["option_size"])
+            _add_options_table(doc, options, omml_by_latex, font,
+                               size_pt=st["option_size"],
+                               max_cols=st["option_cols_max"])
+            if explanation:
+                _add_explanation(doc, explanation, omml_by_latex, font, st["font_size"])
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(out_path))
     return out_path
 
 
-def _add_figure_to(doc, base: Path, rel: str | None, width_cm: float = 10):
+def _add_figure_to(doc, base: Path, rel: str | None, width_cm: float = FIGURE_CM):
     from docx.shared import Cm
-    from docx.enum.text import WD_ALIGN_PARAGRAPH
 
     if not rel or not (base / rel).is_file():
         return
     par = doc.add_paragraph()
-    _set_par_rtl(par, align_right=False)
-    par.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    _set_par_rtl(par, align="center", keep_next=True, before_pt=0, after_pt=5)
     run = par.add_run()
     run.add_picture(str(base / rel), width=Cm(width_cm))
 
 
-def _new_doc(title: str, font: str):
+def _item_figure_images(item: dict, answer: bool = False) -> list[str]:
+    if answer:
+        imgs = item.get("answer_figure_images")
+        if not isinstance(imgs, list) or not imgs:
+            single = item.get("answer_figure_image")
+            imgs = [single] if single else []
+        return [i for i in imgs if i]
+    imgs = item.get("figure_images")
+    if not isinstance(imgs, list) or not imgs:
+        single = item.get("figure_image")
+        imgs = [single] if single else []
+    return [i for i in imgs if i]
+
+
+def _add_images(doc, base: Path, rels: list[str], width_cm: float = FIGURE_CM) -> None:
+    for rel in rels or []:
+        _add_figure_to(doc, base, rel, width_cm)
+
+
+def _add_tables_docx(doc, tables, omml_by_latex: dict, font: str,
+                     size_pt: int = OPTION_SIZE_PT) -> None:
+    for tab in tables or []:
+        rows = tab.get("rows") if isinstance(tab, dict) else None
+        if not rows:
+            continue
+        ncols = max(len(r) for r in rows)
+        if ncols < 1:
+            continue
+        table = doc.add_table(rows=0, cols=ncols)
+        table.style = "Table Grid"
+        _set_table_rtl(table)
+        for row in rows:
+            cells = table.add_row().cells
+            for c in range(ncols):
+                text = str(row[c]) if c < len(row) and row[c] is not None else ""
+                par = cells[c].paragraphs[0]
+                _set_par_rtl(par, align="start", keep_next=False,
+                             before_pt=0, after_pt=0)
+                _add_mixed_runs(par, text, omml_by_latex, font, size_pt)
+
+
+def _set_page_layout(doc):
+    from docx.shared import Cm
+
+    for sec in doc.sections:
+        sec.page_width = Cm(21.0)
+        sec.page_height = Cm(29.7)
+        sec.top_margin = Cm(2.54)
+        sec.bottom_margin = Cm(2.54)
+        sec.left_margin = Cm(1.27)
+        sec.right_margin = Cm(1.27)
+        sec.header_distance = Cm(1.27)
+        sec.footer_distance = Cm(1.27)
+
+
+def _exam_title(title: str, label, kind: str = "exam") -> str:
+    title = (title or "").strip() or "آزمون"
+    suffix = f"آزمون {_fa_digits(label)}"
+    if kind == "answers":
+        prefix = "پاسخ‌نامهٔ تشریحی"
+        if title == "آزمون":
+            return f"{prefix} | {suffix}"
+        return f"{prefix} {title} | {suffix}"
+    if title == "آزمون":
+        return suffix
+    return f"{title} | {suffix}"
+
+
+def _new_doc(title: str, font: str, style: dict | None = None):
     _add_omml_paragraph_shim()
     from docx import Document
 
+    st = _merge_style(style)
     doc = Document()
-    _set_style_rtl(doc, font)
+    _set_style_rtl(doc, font, st["font_size"])
     _set_document_rtl(doc)
-    h = doc.add_heading(title, level=1)
-    _set_par_rtl(h)
-    for run in h.runs:
-        _set_run_rtl(run, font)
+    _set_page_layout(doc)
+    par = doc.add_paragraph()
+    _set_par_rtl(par, align="start", keep_next=True, before_pt=0, after_pt=5)
+    run = par.add_run(_xml_safe(title))
+    _set_run_rtl(run, font, st["font_size"], bold=True)
     return doc
 
 
@@ -774,26 +1030,26 @@ def _permuted_options(item: dict, perm: list[int] | None) -> list[str]:
 
 def build_variant_docx(items_by_id: dict[str, dict], variant: dict, out_path: Path,
                        title: str, font: str, start_number: int,
-                       omml_by_latex: dict[str, str]) -> Path:
+                       omml_by_latex: dict[str, str],
+                       style: dict | None = None) -> Path:
     """Write one shuffled booklet (statement + figure + shuffled options)."""
-    from docx.shared import Cm
-
-    label_fa = _fa_digits(variant["label"])
-    doc = _new_doc(f"{title} — نسخهٔ {label_fa}", font)
+    st = _merge_style(style)
+    doc = _new_doc(_exam_title(title, variant["label"]), font, st)
 
     for pos, iid in enumerate(variant["order"], start=start_number):
         item = items_by_id[iid]
         label = _fa_digits(pos)
         text = item.get("text", "") or ""
         options = _permuted_options(item, variant["options"].get(iid))
-        _add_mixed_paragraph(doc, f"{label}) {text}", omml_by_latex, font, size_pt=11)
-        _add_figure_to(doc, item["base"], item.get("figure_image"))
-        for oi, opt in enumerate(options, start=1):
-            par = _add_mixed_paragraph(
-                doc, f"{_fa_digits(oi)}) {opt}", omml_by_latex, font, size_pt=10)
-            par.paragraph_format.right_indent = Cm(0.6)
-            par.paragraph_format.left_indent = Cm(0)
-        doc.add_paragraph("")
+        _add_mixed_paragraph(doc, f"{label}ـ {text}", omml_by_latex, font,
+                             size_pt=st["font_size"], bold=True,
+                             before_pt=5, after_pt=10)
+        _add_images(doc, item["base"], _item_figure_images(item), st["figure_cm"])
+        _add_tables_docx(doc, item.get("tables"), omml_by_latex, font,
+                         st["option_size"])
+        _add_options_table(doc, options, omml_by_latex, font,
+                           size_pt=st["option_size"],
+                           max_cols=st["option_cols_max"])
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(out_path))
@@ -802,82 +1058,69 @@ def build_variant_docx(items_by_id: dict[str, dict], variant: dict, out_path: Pa
 
 def build_answer_docx(items_by_id: dict[str, dict], variant: dict, out_path: Path,
                       title: str, font: str, start_number: int,
-                      omml_by_latex: dict[str, str]) -> tuple[Path, list[dict]]:
+                      omml_by_latex: dict[str, str],
+                      style: dict | None = None) -> tuple[Path, list[dict]]:
     """Write the descriptive answer sheet aligned with one variant's order."""
-    from docx.shared import Cm
-
-    doc = _new_doc(f"{title} — پاسخ‌نامهٔ تشریحی (نسخهٔ {_fa_digits(variant['label'])})", font)
+    st = _merge_style(style)
+    doc = _new_doc(_exam_title(title, variant["label"], kind="answers"), font, st)
     remapped: list[dict] = []
 
     for pos, iid in enumerate(variant["order"], start=start_number):
         item = items_by_id[iid]
         label = _fa_digits(pos)
-        options = _permuted_options(item, variant["options"].get(iid))
         correct = variant["correct"].get(iid)
+        head = f"{label}ـ پاسخ"
+        if correct is not None:
+            head += f": گزینۀ {_fa_digits(correct)}"
+        _add_mixed_paragraph(doc, head, omml_by_latex, font,
+                             size_pt=st["font_size"], bold=True,
+                             before_pt=5, after_pt=5)
+        _add_images(doc, item["base"], _item_figure_images(item), st["figure_cm"])
+
         explanation, changed = remap_option_refs(item.get("explanation", ""),
-                                                  variant["options"].get(iid) or [])
+                                                 variant["options"].get(iid) or [])
         if changed:
             remapped.append({"id": iid, "refs": changed})
-
-        text = item.get("text", "") or ""
-        if text:
-            _add_mixed_paragraph(doc, f"{label}) {text}", omml_by_latex, font, size_pt=11)
-        else:
-            _add_mixed_paragraph(doc, f"{label})", omml_by_latex, font, size_pt=11, bold=True)
-        _add_figure_to(doc, item["base"], item.get("figure_image"))
-
-        for oi, opt in enumerate(options, start=1):
-            par = _add_mixed_paragraph(
-                doc, f"{_fa_digits(oi)}) {opt}", omml_by_latex, font, size_pt=10,
-                bold=(oi == correct))
-            par.paragraph_format.right_indent = Cm(0.6)
-            par.paragraph_format.left_indent = Cm(0)
-
-        if correct is not None:
-            _add_mixed_paragraph(doc, f"گزینهٔ صحیح: {_fa_digits(correct)}",
-                                 omml_by_latex, font, size_pt=10, bold=True)
-        if explanation:
-            _add_mixed_paragraph(doc, explanation, omml_by_latex, font, size_pt=10)
-        _add_figure_to(doc, item["base"], item.get("answer_figure_image"))
-        doc.add_paragraph("")
+        _add_explanation(doc, explanation, omml_by_latex, font, st["font_size"])
+        _add_tables_docx(doc, item.get("answer_tables"), omml_by_latex, font,
+                         st["option_size"])
+        _add_images(doc, item["base"], _item_figure_images(item, answer=True),
+                    st["figure_cm"])
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(out_path))
     return out_path, remapped
 
 
-def _set_table_rtl(table):
-    from docx.oxml.ns import qn
-    from docx.oxml import OxmlElement
-
-    tblPr = table._tbl.tblPr
-    if tblPr.find(qn("w:bidiVisual")) is None:
-        tblPr.append(OxmlElement("w:bidiVisual"))
-
-
 def build_answer_key_docx(items_by_id: dict[str, dict], variant1: dict,
                           variants: list[dict], out_path: Path,
                           title: str, font: str) -> Path:
     """Write a compact correct-option table covering every variant."""
-    doc = _new_doc(f"{title} — کلید پاسخ‌ها", font)
+    doc = _new_doc(f"{title} | کلید پاسخ‌ها", font)
     table = doc.add_table(rows=1, cols=2 + len(variants))
     table.style = "Table Grid"
     _set_table_rtl(table)
 
+    def set_cell(cell, text: str, bold: bool = False):
+        par = cell.paragraphs[0]
+        _set_par_rtl(par, align="center", keep_next=False, before_pt=0, after_pt=0)
+        run = par.add_run(_xml_safe(text))
+        _set_run_rtl(run, font, 11, bold)
+
     header = table.rows[0].cells
-    header[0].text = "شماره در نسخه ۱"
-    header[1].text = "شمارهٔ اصلی"
+    set_cell(header[0], "شماره در نسخه ۱", bold=True)
+    set_cell(header[1], "شمارهٔ اصلی", bold=True)
     for k, variant in enumerate(variants):
-        header[2 + k].text = f"کلید نسخه {_fa_digits(variant['label'])}"
+        set_cell(header[2 + k], f"کلید نسخه {_fa_digits(variant['label'])}", bold=True)
 
     for pos, iid in enumerate(variant1["order"], start=1):
         item = items_by_id[iid]
         row = table.add_row().cells
-        row[0].text = _fa_digits(pos)
-        row[1].text = _fa_digits(item.get("number")) if item.get("number") is not None else "—"
+        set_cell(row[0], _fa_digits(pos))
+        set_cell(row[1], _fa_digits(item.get("number")) if item.get("number") is not None else "—")
         for k, variant in enumerate(variants):
             correct = variant["correct"].get(iid)
-            row[2 + k].text = _fa_digits(correct) if correct is not None else "—"
+            set_cell(row[2 + k], _fa_digits(correct) if correct is not None else "—")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(out_path))
@@ -920,10 +1163,11 @@ def _manifest(items_by_id: dict[str, dict], variants: list[dict], seed: int,
 
 
 def build_bundle(store: Path, selections: list[dict], out_zip: Path,
-                 title: str = "آزمون", font: str = "Vazirmatn",
+                 title: str = "آزمون", font: str = DOCX_FONT,
                  start_number: int = 1, count: int = 4, seed: int | None = None,
                  shuffle_questions: bool = True, shuffle_options: bool = True,
-                 answer_overrides: dict[str, str | None] | None = None) -> dict:
+                 answer_overrides: dict[str, str | None] | None = None,
+                 style: dict | None = None) -> dict:
     """Build all booklet variants, the answer sheet/key and a manifest in one zip.
 
     Raises ``MatchError`` when answers were selected but at least one question
@@ -955,13 +1199,13 @@ def build_bundle(store: Path, selections: list[dict], out_zip: Path,
         for variant in variants:
             name = f"exam-v{variant['label']}.docx"
             build_variant_docx(by_id, variant, tmp / name, title, font,
-                               start_number, omml_by_latex)
+                               start_number, omml_by_latex, style)
             files.append(name)
 
         if has_answers:
             name = "answers-v1.docx"
             _, remapped = build_answer_docx(by_id, variants[0], tmp / name, title,
-                                            font, start_number, omml_by_latex)
+                                            font, start_number, omml_by_latex, style)
             files.append(name)
             name = "answer-key.docx"
             build_answer_key_docx(by_id, variants[0], variants, tmp / name, title, font)

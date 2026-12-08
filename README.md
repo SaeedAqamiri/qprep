@@ -12,8 +12,13 @@ model calls at all.
 ## Features
 
 - **Page-by-page VLM extraction** with a compact JSON prompt (fast, low reasoning).
-- **Parallel processing** — pages are extracted concurrently (default 4 workers;
-  tested up to 16 concurrent requests against avalai without rate-limit errors).
+- **Marker-guided extraction** — the PDF text layer is scanned for dashed question
+  markers (`-1`, `-2`, ...). When the user supplies the exact question count, each
+  question/answer is cropped as its own band and sent to the model separately, so
+  merged boundaries and wrong printed numbers no longer happen. When markers are
+  absent, the old whole-page extraction is used with a count-mismatch warning.
+- **Parallel processing** — pages/bands are extracted concurrently (default 4
+  workers; tested up to 16 concurrent requests against avalai).
 - **Free text-layer cross-check** — digits, operators and the *positions* in the
   embedded PDF text layer are reliable even when the font's Unicode map is broken.
   Option values and the numeric tokens of each question body are compared with the
@@ -24,16 +29,34 @@ model calls at all.
   LLM. Existing stores can be re-tagged from the UI.
 - **Simple web UI** — upload a PDF, watch live progress, and browse stored exams
   with question text, options and click-to-zoom figure/question images.
+- **Multiple images per question** — each question/answer keeps a gallery of
+  figures. The model extracts every figure/table bbox it finds, and in the editor
+  you can crop any region of the page and **add** it (or delete/replace images).
+- **Textual tables** — tables detected in a text-based PDF are stored as rows and
+  rendered as real RTL tables in both the UI and the exported Word files (tables
+  that are just images stay images).
 - **Selective import to Seemorgh** — pick any subset of extracted questions in
   the builder tab and push them into a Seemorgh question bank, with source
   metadata (Konkur year, mock exam date, authored, ...) and optional answer-sheet
   matching.
+- **RTL exam layout** — generated booklets use an A4 RTL layout with Vazirmatn,
+  12 pt text, bold statements and borderless 4/2/1-column option tables; answer
+  sheets are descriptive (`Nـ پاسخ: گزینۀ X` + solution).
+- **Optional AI visual review** — tick «بازبینی با AI» in the builder to render
+  the generated booklets and have a vision model flag layout problems. If a
+  serious issue is found, the bundle is rebuilt once with a conservative style.
+  This needs Microsoft Word (or LibreOffice) on the machine running qprep and is
+  off by default because it costs model tokens.
 
 ## Requirements
 
 - Python 3.10+ (developed on 3.14)
 - `pillow` (with `raqm` for correct Persian shaping)
 - poppler-utils: `pdftoppm`, `pdftotext`
+- The **Vazirmatn** font, to render the generated DOCX as intended. If it is not
+  installed, Word substitutes another font (layout is unaffected).
+- Optional AI review only: Microsoft Word (Windows) or LibreOffice, so the DOCX
+  can be rendered for the vision model.
 - A vision model on an OpenAI-compatible endpoint. The provider/API key is read
   from `api.txt` next to the sources (handy for the portable Windows build) or
   from `~/api.txt` (an `avalai` block with `apikey` and `baseURL`), or from the
@@ -60,6 +83,11 @@ python3 qprep.py show <slug> -o prep
 python3 qprep_ui.py --port 8010
 # open http://127.0.0.1:8010
 ```
+
+For each uploaded PDF you can set an optional **question count**. When it matches
+the dashed markers found in the PDF text layer, extraction runs in marker-guided
+mode (one model call per question band); otherwise it falls back to page mode and
+reports a mismatch.
 
 ### Import into Seemorgh
 

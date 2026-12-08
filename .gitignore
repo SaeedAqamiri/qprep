@@ -10,3 +10,13 @@ venv/
 
 # windows portable build output
 dist/
+
+# bundled exam data / archives (large; not source)
+TabePayeh-9-Exams/
+TabePayeh-9-Exams.zip
+
+# local test config (may contain API keys)
+api.txt.local-test
+
+# windows download junk
+*:Zone.Identifier

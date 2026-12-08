@@ -39,7 +39,7 @@ NODE_URLS = [
     f"https://mirrors.huaweicloud.com/nodejs/v{NODE_VER}/win-x64/node.exe",
 ]
 
-SRC_FILES = ["qprep.py", "qprep_ui.py", "exam_builder.py", "README.md"]
+SRC_FILES = ["qprep.py", "qprep_ui.py", "exam_builder.py", "exam_review.py", "README.md"]
 SRC_DIRS = ["static", "tools"]
 
 START_BAT = """\

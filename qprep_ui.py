@@ -45,15 +45,19 @@ def _progress(job_id: str):
 
 
 def run_job(job_id: str, pdf: Path, model: str, force: bool, concurrency: int,
-            kind: str = "exam", page_range: tuple[int, int] | None = None):
+            kind: str = "exam", page_range: tuple[int, int] | None = None,
+            expected_count: int | None = None):
     try:
         cached = (STORE / qprep.slugify(pdf) / "meta.json").is_file() and not force
         meta = qprep.preprocess(pdf, STORE, model=model, force=force,
                                 concurrency=concurrency, progress=_progress(job_id),
-                                kind=kind, page_range=page_range)
+                                kind=kind, page_range=page_range,
+                                expected_count=expected_count)
         with LOCK:
             JOBS[job_id].update(status="done", slug=meta["slug"], count=meta["count"],
-                                suspect=meta.get("suspect_count", 0), cached=cached)
+                                suspect=meta.get("suspect_count", 0), cached=cached,
+                                marker_count=meta.get("marker_count"),
+                                count_mismatch=meta.get("count_mismatch"))
     except Exception as e:  # noqa: BLE001
         with LOCK:
             JOBS[job_id].update(status="error", error=str(e), trace=traceback.format_exc())
@@ -113,6 +117,14 @@ PAGE = """<!doctype html>
   .srcwrap {{ margin-top:6px; }}
   .srcwrap summary {{ cursor:pointer; color:var(--acc); font-size:12px; }}
   .figbtn {{ background:#2f3a2a; color:#d6e8c8; border:1px solid var(--line); font-size:12px; padding:3px 10px; }}
+  .figs {{ margin-top:6px; }}
+  .figitem {{ position:relative; display:inline-block; margin:2px 2px 8px 8px; vertical-align:top; }}
+  .figitem .thumb {{ max-height:90px; display:block; border:1px solid var(--line); border-radius:6px; }}
+  .figdel {{ position:absolute; top:-7px; left:-7px; background:var(--err); color:#fff; border:0; border-radius:50%; width:20px; height:20px; line-height:18px; padding:0; font-size:13px; cursor:pointer; }}
+  .figedit {{ position:absolute; bottom:2px; left:2px; font-size:10px; padding:1px 6px; background:#2a3550; color:#cfd8ea; border:1px solid var(--line); border-radius:5px; cursor:pointer; }}
+  .tblwrap {{ margin-top:6px; overflow:auto; }}
+  .tblwrap table {{ border-collapse:collapse; width:100%; direction:rtl; }}
+  .tblwrap th, .tblwrap td {{ border:1px solid var(--line); padding:4px 8px; font-size:13px; text-align:right; }}
   .cropov {{ position:fixed; inset:0; background:rgba(0,0,0,.9); z-index:200; display:flex; align-items:center; justify-content:center; padding:16px; }}
   .cropbox {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; max-width:96vw; max-height:96vh; overflow:auto; }}
   .crophead {{ margin-bottom:8px; color:var(--mut); font-size:13px; }}
@@ -239,6 +251,9 @@ PAGE = """<!doctype html>
         <input id="buildSeed" dir="ltr" placeholder="خودکار" style="width:90px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px">
       </label>
       <input id="examTitle" placeholder="عنوان آزمون" value="آزمون" style="background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;flex:1;min-width:140px">
+      <label title="بازبینی ظاهری خروجی با یک مدل بینایی (هزینهٔ مدل)"><input type="checkbox" id="reviewAI"> بازبینی با AI</label>
+      <label id="autoFixWrap" style="opacity:.55" title="اگر مدل ایراد جدی چیدمانی دید، یک بار با تنظیمات محافظه‌کارانه دوباره ساخته می‌شود"><input type="checkbox" id="autoFixAI" checked disabled> اصلاح خودکار</label>
+      <span class="status" id="buildMsg" style="margin:0;min-height:0"></span>
       <button id="buildDocx">ساخت آزمون‌ها</button>
     </div>
   </div><!-- /tab-build -->
@@ -293,7 +308,8 @@ function renderFileRanges(input, box) {{
   box.innerHTML = [...input.files].map((f, i) =>
     '<div class="frange" data-i="' + i + '"><span class="fname">' + esc(f.name) + '</span>' +
     '<label>از صفحه <input type="number" min="1" class="rfrom" placeholder="اول"></label>' +
-    '<label>تا صفحه <input type="number" min="1" class="rto" placeholder="آخر"></label></div>').join('');
+    '<label>تا صفحه <input type="number" min="1" class="rto" placeholder="آخر"></label>' +
+    '<label>تعداد سوال <input type="number" min="1" class="qcount" placeholder="مثلاً ۲۵"></label></div>').join('');
 }}
 
 function fileItems(input, box) {{
@@ -303,6 +319,7 @@ function fileItems(input, box) {{
       file: f,
       from: row ? row.querySelector(".rfrom").value : "",
       to: row ? row.querySelector(".rto").value : "",
+      count: row && row.querySelector(".qcount") ? row.querySelector(".qcount").value : "",
     }};
   }});
 }}
@@ -335,6 +352,7 @@ async function runQueue(items, o) {{
   const lines = results.map(x => x.ok
     ? '<div style="color:var(--ok)">✔ ' + esc(x.file) + ' — ' + x.job.count + ' ' + unit +
       (x.job.suspect ? ' / <span style="color:var(--err)">' + x.job.suspect + ' مشکوک</span>' : '') +
+      (x.job.count_mismatch ? ' / <span style="color:var(--err)">⚠ تعداد نشانگرها با عدد واردشده فرق دارد</span>' : '') +
       (x.job.cached ? ' <span style="color:var(--mut)">(از پردازش قبلی)</span>' : '') + '</div>'
     : '<div class="err">✘ ' + esc(x.file) + ' — ' + esc(x.error || (x.job && x.job.error) || "خطا") + '</div>');
   o.statusEl.innerHTML = (total > 1 ? '<div style="margin-bottom:4px">' + okN + ' از ' + total + ' فایل موفق:</div>' : '') + lines.join("");
@@ -358,6 +376,7 @@ $("form").addEventListener("submit", async ev => {{
       fd.append("force", $("force").checked ? "1" : "0");
       if (it.from) fd.append("from", it.from);
       if (it.to) fd.append("to", it.to);
+      if (it.count) fd.append("count", it.count);
       return fd;
     }},
   }});
@@ -445,31 +464,30 @@ async function loadExams() {{
           (m.edited_count ? ' / <span style="color:var(--ok)">' + m.edited_count + ' ویرایش‌شده</span>' : '');
         ql.innerHTML = m.questions.map(q => {{
         const opts = (q.options || []).map((o,i) => '(' + (i+1) + ') ' + o).join('  ');
-        const fig = q.figure_image ? '<img class="thumb" src="' + m.base + '/' + q.figure_image + '" data-full="' + m.base + '/' + q.figure_image + '">' : '';
+        const figs = figureGalleryHtml(m.base, q);
         const full = q.question_image ? '<a class="img" href="#" data-full="' + m.base + '/' + q.question_image + '">تصویر کامل سوال</a>' : '';
         const pagefull = q.page_image ? ' <a class="img" href="#" data-full="' + m.base + '/' + q.page_image + '">تصویر کامل صفحه</a>' : '';
         const warn = q.suspect ? '<div class="warn" style="color:var(--err);font-size:12px">⚠ مشکوک: ' + (q.warnings||[]).join(' | ') + '</div>' : '';
         const flag = q.suspect ? ' <span style="color:var(--err)">⚠</span>' : '';
         const edited = q.edited ? ' <span class="edited">✔ ویرایش‌شده</span>' : '';
         const btn = '<button class="editbtn" data-page="' + q.page + '" data-number="' + q.number + '">ویرایش</button>';
-        const figbtn = q.figure_image ? '<button class="figbtn" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + m.base + '/' + q.figure_image + '" data-mode="fig">ویرایش شکل</button>' : '';
-        const pagebtn = q.has_figure ? '<button class="figbtn" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + m.base + '/' + q.page_image + '" data-mode="page">از روی صفحه</button>' : '';
+        const addbtn = q.page_image ? '<button class="figbtn addfig" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + m.base + '/' + q.page_image + '">افزودن تصویر از صفحه</button>' : '';
         const figsaved = q.figure_edited ? ' <span class="edited">✔ شکل ویرایش‌شده</span>' : '';
         const src = '<details class="srcwrap"><summary>LaTeX</summary><div class="mathsrc">' + esc(q.text) + (q.options && q.options.length ? '\\n' + esc(q.options.map((o,i)=>'('+(i+1)+') '+o).join('\\n')) : '') + '</div></details>';
         const raw = encodeURIComponent(JSON.stringify({{text: q.text, options: q.options || []}}));
         return '<div class="q" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + raw + '">' +
-          '<div class="qhead"><span class="num">سوال ' + q.number + '</span> (صفحه ' + (q.page+1) + ')' + tagBadges(q) + flag + edited + figsaved + btn + figbtn + pagebtn + '</div>' +
-          '<div class="qbody"><div class="qtext">' + esc(q.text) + '</div><div class="opts">' + esc(opts) + '</div></div>' + src + fig + full + pagefull + warn + '</div>';
+          '<div class="qhead"><span class="num">سوال ' + q.number + '</span> (صفحه ' + (q.page+1) + ')' + tagBadges(q) + flag + edited + figsaved + btn + addbtn + '</div>' +
+          '<div class="qbody"><div class="qtext">' + esc(q.text) + '</div><div class="opts">' + esc(opts) + '</div></div>' + src + figs + tableHtml(q) + full + pagefull + warn + '</div>';
       }}).join('') + failedPagesHtml(m);
       renderMath(ql);
-      ql.querySelectorAll('[data-full]').forEach(el => {{
-        el.onclick = ev => {{ ev.preventDefault(); showLightbox(el.getAttribute('data-full')); }};
+      const byKey = {{}};
+      (m.questions || []).forEach(q => byKey[q.page + ":" + q.number] = q);
+      ql.querySelectorAll('.q').forEach(card => {{
+        const q = byKey[card.getAttribute('data-page') + ":" + card.getAttribute('data-number')];
+        if (q) wireFigureButtons(card, e.slug, q, m.base);
       }});
       ql.querySelectorAll('.editbtn').forEach(btn => {{
         btn.onclick = () => startEdit(btn, e.slug, m.base);
-      }});
-      ql.querySelectorAll('.figbtn').forEach(btn => {{
-        btn.onclick = () => startFigureEdit(btn, e.slug, btn.getAttribute("data-mode"), btn.getAttribute("data-src"));
       }});
       wireReprocess(ql, e.slug, async fin => {{
         await fill();
@@ -549,7 +567,69 @@ function tagBadges(q) {{
   return out.length ? ' ' + out.join(' ') : '';
 }}
 
-function startFigureEdit(btn, slug, mode, src) {{
+function figureList(q) {{
+  let imgs = Array.isArray(q.figure_images) ? q.figure_images.slice() : [];
+  if (q.figure_image && imgs.indexOf(q.figure_image) < 0) imgs.unshift(q.figure_image);
+  return imgs;
+}}
+function tableHtml(q) {{
+  const tabs = Array.isArray(q.tables) ? q.tables : [];
+  if (!tabs.length) return "";
+  return tabs.map(t => {{
+    const rows = t.rows || [];
+    if (!rows.length) return "";
+    const body = rows.map((row, ri) => '<tr>' + row.map(c =>
+      (ri === 0 ? '<th>' + esc(c) + '</th>' : '<td>' + esc(c) + '</td>')).join('') + '</tr>').join('');
+    return '<div class="tblwrap"><table>' + body + '</table></div>';
+  }}).join('');
+}}
+function figureGalleryHtml(base, q) {{
+  const imgs = figureList(q);
+  if (!imgs.length) return '<div class="figs"></div>';
+  return '<div class="figs">' + imgs.map((rel, i) =>
+    '<span class="figitem">' +
+      '<img class="thumb" src="' + base + '/' + rel + '" data-full="' + base + '/' + rel + '">' +
+      '<button class="figdel" data-rel="' + esc(rel) + '" title="حذف تصویر">×</button>' +
+      '<button class="figedit" data-idx="' + i + '" data-src="' + base + '/' + rel + '" title="ویرایش تصویر">ویرایش</button>' +
+    '</span>').join('') + '</div>';
+}}
+function wireFigureButtons(card, slug, q, base) {{
+  card.querySelectorAll('.figs [data-full]').forEach(el => {{
+    el.onclick = ev => {{ ev.preventDefault(); showLightbox(el.getAttribute('data-full')); }};
+  }});
+  card.querySelectorAll('.figdel').forEach(btn => {{
+    btn.onclick = async ev => {{
+      ev.preventDefault();
+      const rel = btn.getAttribute('data-rel');
+      if (!confirm('این تصویر حذف شود؟')) return;
+      const r = await fetch('api/figure-image', {{ method:'POST', headers:{{'Content-Type':'application/json'}},
+        body: JSON.stringify({{slug, page: q.page, number: q.number, action:'delete', rel}}) }});
+      const j = await r.json();
+      if (!r.ok) {{ alert(j.error || 'خطا'); return; }}
+      refreshFigureGallery(card, slug, j.question, base);
+    }};
+  }});
+  card.querySelectorAll('.figedit').forEach(btn => {{
+    btn.onclick = () => startFigureEdit(btn, slug, 'fig', btn.getAttribute('data-src'), 'replace',
+      parseInt(btn.getAttribute('data-idx') || '0'),
+      (qq) => refreshFigureGallery(card, slug, qq, base));
+  }});
+  const add = card.querySelector('.addfig');
+  if (add) {{
+    add.onclick = () => startFigureEdit(add, slug, 'page', add.getAttribute('data-src'), 'add', -1,
+      (qq) => refreshFigureGallery(card, slug, qq, base));
+  }}
+}}
+function refreshFigureGallery(card, slug, q, base) {{
+  const gal = card.querySelector('.figs');
+  if (gal) {{ gal.outerHTML = figureGalleryHtml(base, q); }}
+  else {{ card.insertAdjacentHTML('beforeend', figureGalleryHtml(base, q)); }}
+  wireFigureButtons(card, slug, q, base);
+}}
+
+function startFigureEdit(btn, slug, mode, src, action, index, onSaved) {{
+  action = action || "replace";
+  index = index || 0;
   const card = btn.closest(".q");
   const page = parseInt(btn.getAttribute("data-page"));
   const number = parseInt(btn.getAttribute("data-number"));
@@ -669,11 +749,14 @@ function startFigureEdit(btn, slug, mode, src) {{
     foot.onclick = async () => {{
       const fmsg = ov.querySelector(".fmsg");
       fmsg.textContent = "در حال ذخیره…";
+      const body = {{slug, page, number, image: canvas.toDataURL("image/png")}};
+      if (action === "add") body.action = "add";
+      else body.index = index;
       const r = await fetch("api/figure-image", {{ method:"POST", headers:{{"Content-Type":"application/json"}},
-        body: JSON.stringify({{slug, page, number, image: canvas.toDataURL("image/png")}}) }});
+        body: JSON.stringify(body) }});
       const j = await r.json();
       if (!r.ok) {{ fmsg.innerHTML = '<span class="err">' + (j.error||"خطا") + '</span>'; return; }}
-      refreshThumb(j.question);
+      if (onSaved) onSaved(j.question); else refreshThumb(j.question);
       fmsg.innerHTML = '<span style="color:var(--ok)">ذخیره شد</span>';
     }};
   }}
@@ -862,6 +945,7 @@ function renderPairPanel(pairing) {{
   if (!pairing.pool.length) {{
     box.style.display = "block";
     box.innerHTML = '<b>جفت‌سازی پاسخ‌ها</b><div class="err">هیچ پاسخ‌نامه‌ای در منابع انتخاب‌شده پیدا نشد.</div>';
+    box.scrollIntoView({{behavior:"smooth", block:"start"}});
     return;
   }}
   const rowsHtml = pairing.rows.map(row => {{
@@ -886,10 +970,42 @@ function renderPairPanel(pairing) {{
       if (!sel.value) {{ missing = true; return; }}
       map.push({{ q: sel.getAttribute("data-q"), a: sel.value }});
     }});
-    if (missing) {{ $("buildStatus").innerHTML = '<span class="err">برای همهٔ سوال‌ها پاسخ انتخاب کن</span>'; return; }}
+    if (missing) {{ buildFeedback('<span class="err">برای همهٔ سوال‌ها پاسخ انتخاب کن</span>'); return; }}
     runBuild(pairing.picks, map);
   }};
+  box.scrollIntoView({{behavior:"smooth", block:"start"}});
 }}
+function buildFeedback(html) {{
+  $("buildMsg").innerHTML = html;
+  $("buildStatus").innerHTML = html;
+}}
+function reviewReportHtml(j) {{
+  let h = "";
+  if (j.review_error) {{
+    h += '<div class="status" style="margin-top:8px;color:var(--err)">بازبینی AI انجام نشد: ' + esc(j.review_error) + '</div>';
+  }}
+  if (j.review) {{
+    const r = j.review;
+    const issues = r.issues || [];
+    const state = r.ok ? "ظاهر سالم است" : "ایراد چیدمانی دارد";
+    h += '<div class="status" style="margin-top:8px"><b>بازبینی AI (' + esc(r.model || "") + '):</b> ' +
+      esc(r.summary || state) + '</div>';
+    if (issues.length) {{
+      h += '<ul style="margin:4px 0 0;padding-right:18px">' + issues.map(it =>
+        '<li>' + esc(it.issue || it.message || "") +
+        (it.fix ? ' — <span class="qmeta">' + esc(it.fix) + '</span>' : '') + '</li>').join("") + '</ul>';
+    }}
+    if (j.auto_fixed) {{
+      h += '<div class="qmeta" style="margin-top:4px">اصلاح خودکار با تنظیمات محافظه‌کارانه (فونت کوچک‌تر، حداکثر ۲ ستون گزینه، شکل کوچک‌تر) اعمال شد.</div>';
+    }}
+  }}
+  return h;
+}}
+$("reviewAI").onchange = () => {{
+  const on = $("reviewAI").checked;
+  $("autoFixAI").disabled = !on;
+  $("autoFixWrap").style.opacity = on ? "1" : ".55";
+}};
 async function runBuild(picks, answerMap) {{
   const start = parseInt($("startNum").value) || 1;
   const title = $("examTitle").value || "آزمون";
@@ -904,23 +1020,32 @@ async function runBuild(picks, answerMap) {{
     shuffle_questions: $("shuffleQs").checked,
     shuffle_options: $("shuffleOpts").checked,
     answer_map: answerMap || [],
+    review_ai: $("reviewAI").checked,
+    review_autofix: $("autoFixAI").checked,
   }};
-  $("buildStatus").textContent = "در حال ساخت " + count + " نسخه…";
+  buildFeedback("در حال ساخت " + count + " نسخه…" +
+    ($("reviewAI").checked ? " و بازبینی AI" : ""));
   const r = await fetch("api/build", {{ method:"POST", headers:{{"Content-Type":"application/json"}},
     body: JSON.stringify(payload) }});
   const j = await r.json();
   if (!r.ok) {{
-    $("buildStatus").innerHTML = '<span class="err">' + esc(j.error || "خطا") + '</span>';
+    buildFeedback('<span class="err">' + esc(j.error || "خطا") + '</span>');
     return;
   }}
   const names = (j.files || []).join("، ");
-  $("buildStatus").innerHTML = '<a class="img" href="' + j.url + '" download>دانلود بستهٔ ZIP</a>' +
-    (names ? ' <span class="qmeta">(' + esc(names) + ')</span>' : '');
+  buildFeedback('<a class="img" href="' + j.url + '" download>دانلود بستهٔ ZIP</a>' +
+    (names ? ' <span class="qmeta">(' + esc(names) + ')</span>' : ''));
+  if (j.review || j.review_error) {{
+    $("buildStatus").innerHTML += reviewReportHtml(j);
+    $("buildMsg").innerHTML += (j.review && j.review.ok)
+      ? ' <span class="qmeta">✓ بازبینی AI</span>'
+      : ' <span class="qmeta">⚠ بازبینی AI</span>';
+  }}
   window.location = j.url;
 }}
 $("buildDocx").onclick = async () => {{
   const picks = selectedPicks();
-  if (!picks.length) {{ $("buildStatus").textContent = "هیچ موردی انتخاب نشده"; return; }}
+  if (!picks.length) {{ buildFeedback("هیچ موردی انتخاب نشده"); return; }}
   const pairing = computePairing(picks);
   if (!pairing.ok) {{ renderPairPanel(pairing); return; }}
   $("pairPanel").style.display = "none";
@@ -945,6 +1070,7 @@ $("formA").addEventListener("submit", async ev => {{
       fd.append("kind", "answers");
       if (it.from) fd.append("from", it.from);
       if (it.to) fd.append("to", it.to);
+      if (it.count) fd.append("count", it.count);
       return fd;
     }},
   }});
@@ -979,14 +1105,14 @@ async function loadSheets() {{
           (m.edited_count ? ' / <span style="color:var(--ok)">' + m.edited_count + ' ویرایش‌شده</span>' : '');
         ql.innerHTML = m.questions.map(q => ansCard(m, q)).join('') + failedPagesHtml(m);
         renderMath(ql);
-        ql.querySelectorAll('[data-full]').forEach(el => {{
-          el.onclick = ev => {{ ev.preventDefault(); showLightbox(el.getAttribute('data-full')); }};
+        const byKey = {{}};
+        (m.questions || []).forEach(q => byKey[q.page + ":" + q.number] = q);
+        ql.querySelectorAll('.q').forEach(card => {{
+          const q = byKey[card.getAttribute('data-page') + ":" + card.getAttribute('data-number')];
+          if (q) wireFigureButtons(card, e.slug, q, m.base);
         }});
         ql.querySelectorAll('.editbtn').forEach(btn => {{
           btn.onclick = () => startAnsEdit(btn, e.slug);
-        }});
-        ql.querySelectorAll('.figbtn').forEach(btn => {{
-          btn.onclick = () => startFigureEdit(btn, e.slug, btn.getAttribute("data-mode"), btn.getAttribute("data-src"));
         }});
         wireReprocess(ql, e.slug, async fin => {{
           await fill();
@@ -1021,17 +1147,16 @@ function ansCard(m, q) {{
                       : '<div class="qtext" style="color:var(--mut)">(صورت سوال در پاسخ‌نامه چاپ نشده)</div>';
   const optsHtml = hasOpts ? '<div class="opts">' + opts + '</div>' : '';
   const exp = q.explanation ? '<div class="exp">' + esc(q.explanation) + '</div>' : '';
-  const fig = q.figure_image ? '<img class="thumb" src="' + m.base + '/' + q.figure_image + '" data-full="' + m.base + '/' + q.figure_image + '">' : '';
+  const figs = figureGalleryHtml(m.base, q);
   const full = q.question_image ? '<a class="img" href="#" data-full="' + m.base + '/' + q.question_image + '">تصویر کل بلوک</a>' : '';
   const pagefull = q.page_image ? ' <a class="img" href="#" data-full="' + m.base + '/' + q.page_image + '">تصویر صفحه</a>' : '';
   const edited = q.edited ? ' <span class="edited">✔ ویرایش‌شده</span>' : '';
   const btn = '<button class="editbtn" data-page="' + q.page + '" data-number="' + q.number + '">ویرایش</button>';
-  const figbtn = q.figure_image ? '<button class="figbtn" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + m.base + '/' + q.figure_image + '" data-mode="fig">ویرایش شکل</button>' : '';
-  const pagebtn = q.has_figure ? '<button class="figbtn" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + m.base + '/' + q.page_image + '" data-mode="page">از روی صفحه</button>' : '';
+  const addbtn = q.page_image ? '<button class="figbtn addfig" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + m.base + '/' + q.page_image + '">افزودن تصویر از صفحه</button>' : '';
   const raw = encodeURIComponent(JSON.stringify({{text: q.text || "", options: q.options || [], explanation: q.explanation || "", correct: q.correct || null}}));
   return '<div class="q ans" data-page="' + q.page + '" data-number="' + q.number + '" data-src="' + raw + '">' +
-    '<div class="qhead"><span class="num">پاسخ ' + q.number + '</span> (صفحه ' + (q.page+1) + ') ' + tagBadges(q) + corr + edited + btn + figbtn + pagebtn + '</div>' +
-    stmt + optsHtml + exp + fig + full + pagefull + '</div>';
+    '<div class="qhead"><span class="num">پاسخ ' + q.number + '</span> (صفحه ' + (q.page+1) + ') ' + tagBadges(q) + corr + edited + btn + addbtn + '</div>' +
+    stmt + optsHtml + exp + figs + tableHtml(q) + full + pagefull + '</div>';
 }}
 
 function startAnsEdit(btn, slug) {{
@@ -1405,12 +1530,18 @@ class Handler(BaseHTTPRequestHandler):
             first = last = 0
         if first > 0 or last > 0:
             page_range = (max(1, first or 1), last if last >= max(1, first) else 10 ** 9)
+        try:
+            expected_count = int((form.get("count", ("", b""))[1]).decode() or 0)
+        except (ValueError, AttributeError):
+            expected_count = 0
+        expected_count = expected_count if expected_count > 0 else None
         job = uuid.uuid4().hex[:12]
         with LOCK:
             JOBS[job] = {"status": "running", "stage": "queued", "done": 0, "total": 0,
                          "message": "در صف…", "file": safe}
         threading.Thread(target=run_job,
-                         args=(job, dest, model, force, concurrency, kind, page_range),
+                         args=(job, dest, model, force, concurrency, kind, page_range,
+                               expected_count),
                          daemon=True).start()
         self._json({"job": job})
 
@@ -1517,8 +1648,18 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             self._json({"error": "page/number required"}, 400)
             return
+        action = str(payload.get("action") or "replace")
         try:
-            q = qprep.replace_figure_image(STORE, slug, page, number, payload.get("image", ""))
+            if action == "add":
+                q = qprep.add_figure_image(STORE, slug, page, number,
+                                           payload.get("image", ""))
+            elif action == "delete":
+                q = qprep.delete_figure_image(STORE, slug, page, number,
+                                              str(payload.get("rel") or ""))
+            else:
+                q = qprep.replace_figure_image(STORE, slug, page, number,
+                                               payload.get("image", ""),
+                                               index=int(payload.get("index") or 0))
         except qprep.QPrepError as e:
             self._json({"error": str(e)}, 400)
             return
@@ -1630,6 +1771,9 @@ class Handler(BaseHTTPRequestHandler):
                 seed = None
         shuffle_questions = bool(payload.get("shuffle_questions", True))
         shuffle_options = bool(payload.get("shuffle_options", True))
+        review_ai = bool(payload.get("review_ai", False))
+        review_autofix = bool(payload.get("review_autofix", True))
+        review_model = str(payload.get("review_model") or "")
         overrides: dict[str, str | None] = {}
         for pair in payload.get("answer_map") or []:
             if not isinstance(pair, dict):
@@ -1641,11 +1785,12 @@ class Handler(BaseHTTPRequestHandler):
 
         BUILD_DIR.mkdir(parents=True, exist_ok=True)
         token = uuid.uuid4().hex[:8]
+        zip_path = BUILD_DIR / f"bundle-{token}.zip"
         try:
             import exam_builder
             try:
                 result = exam_builder.build_bundle(
-                    STORE, selections, BUILD_DIR / f"bundle-{token}.zip",
+                    STORE, selections, zip_path,
                     title=title, start_number=start, count=variants_count,
                     seed=seed, shuffle_questions=shuffle_questions,
                     shuffle_options=shuffle_options, answer_overrides=overrides,
@@ -1663,9 +1808,42 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # noqa: BLE001
             self._json({"error": f"build failed: {e}"}, 500)
             return
+
+        review = None
+        review_error = None
+        auto_fixed = False
+        if review_ai:
+            try:
+                import exam_review
+                model = review_model or exam_review.REVIEW_MODEL
+                review = exam_review.review_bundle(result["zip"], model=model)
+                if review_autofix and exam_review.needs_autofix(review):
+                    try:
+                        result = exam_builder.build_bundle(
+                            STORE, selections, zip_path,
+                            title=title, start_number=start, count=variants_count,
+                            seed=seed, shuffle_questions=shuffle_questions,
+                            shuffle_options=shuffle_options, answer_overrides=overrides,
+                            style=exam_builder.COMPACT_STYLE,
+                        )
+                        auto_fixed = True
+                    except Exception as e:  # noqa: BLE001
+                        review_error = f"اصلاح خودکار ناموفق بود: {e}"
+            except exam_review.ReviewError as e:
+                review_error = str(e)
+            except Exception as e:  # noqa: BLE001
+                review_error = f"بازبینی ناموفق بود: {e}"
+
         name = result["zip"].name
-        self._json({"ok": True, "url": f"build/{name}", "name": name,
-                    "files": result["files"], "seed": result["seed"]})
+        response = {"ok": True, "url": f"build/{name}", "name": name,
+                    "files": result["files"], "seed": result["seed"]}
+        if review is not None:
+            response["review"] = review
+        if review_error:
+            response["review_error"] = review_error
+        if auto_fixed:
+            response["auto_fixed"] = True
+        self._json(response)
 
     def _serve_file(self, path: Path):
         try:

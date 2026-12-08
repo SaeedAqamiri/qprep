@@ -45,7 +45,7 @@ DEFAULT_MODEL = os.environ.get("QPREP_MODEL", "glm-5.3-flash")
 DEFAULT_STORE = Path(os.environ.get("QPREP_STORE", "prep"))
 DEFAULT_DPI = 150
 MAX_IMAGE_DIM = 1600
-REQUEST_TIMEOUT = int(os.environ.get("QPREP_TIMEOUT", "120"))
+REQUEST_TIMEOUT = int(os.environ.get("QPREP_TIMEOUT", "300"))
 MAX_ATTEMPTS = int(os.environ.get("QPREP_ATTEMPTS", "2"))
 DEFAULT_CONCURRENCY = int(os.environ.get("QPREP_CONCURRENCY", "4"))
 API_TXT = Path.home() / "api.txt"
@@ -192,6 +192,48 @@ def vlm_json(image_path: Path, prompt: str, model: str, timeout: int = REQUEST_T
                 _time.sleep(min(2 ** attempt * 2, 15))
                 continue
     raise QPrepError(f"vision request failed: {last_err}")
+
+
+def vlm_json_images(image_paths: list[Path], prompt: str, model: str,
+                    timeout: int = REQUEST_TIMEOUT) -> str:
+    """Send several images + one prompt to the vision model, return the reply."""
+    api_key, base = _api_key_base()
+    content: list[dict] = [{"type": "text", "text": prompt}]
+    for path in image_paths:
+        mime = "image/png" if str(path).lower().endswith(".png") else "image/jpeg"
+        b64 = base64.b64encode(Path(path).read_bytes()).decode()
+        content.append({"type": "image_url",
+                        "image_url": {"url": f"data:{mime};base64," + b64}})
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": content}],
+        "temperature": 0,
+    }
+    req = urllib.request.Request(
+        base + "/chat/completions",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+    )
+    last_err: Exception | None = None
+    import time as _time
+
+    for attempt in range(max(1, MAX_ATTEMPTS)):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            return data["choices"][0]["message"]["content"]
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code in (429, 500, 502, 503, 504) and attempt + 1 < max(1, MAX_ATTEMPTS):
+                _time.sleep(min(2 ** attempt * 2, 15))
+                continue
+            raise QPrepError(f"review request failed ({e.code}): {e.read().decode('utf-8', 'ignore')[:200]}")
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            if attempt + 1 < max(1, MAX_ATTEMPTS):
+                _time.sleep(min(2 ** attempt * 2, 15))
+                continue
+    raise QPrepError(f"review request failed: {last_err}")
 
 
 def chat_json(prompt: str, model: str, timeout: int = REQUEST_TIMEOUT) -> str:
@@ -574,6 +616,225 @@ def textlayer_for_page(pdf: Path, page_no: int) -> dict:
     return result
 
 
+# ---------------------------------------------------------------------------
+# question markers + band planning (text layer, no model calls)
+# ---------------------------------------------------------------------------
+
+_EDGE_DASHES = {"-", "–", "—", "ـ"}
+_MARKER_TOKEN = re.compile(r"^\s*[-–—ـ]?\s*([0-9۰-۹]{1,3})\s*[-–—ـ]?\s*$")
+
+
+def _near_dash(w, words) -> bool:
+    text = w[4].strip()
+    if text and (text[0] in _EDGE_DASHES or text[-1] in _EDGE_DASHES):
+        return True
+    for v in words:
+        if v is w:
+            continue
+        if v[4].strip() not in _EDGE_DASHES:
+            continue
+        if abs(v[3] - w[3]) < 6:
+            if -4 < (w[0] - v[2]) < 4 or -4 < (v[0] - w[2]) < 4:
+                return True
+    return False
+
+
+def markers_from_words(width: float, height: float, words) -> list[dict]:
+    """Find dashed question markers near a page edge, top-down.
+
+    Accepts ``-12`` as one token and ``-`` + ``12`` as two adjacent tokens.
+    Returns ``[{"number": int, "y": 0..1, "x": 0..1}]``.
+    """
+    if not width or not height:
+        return []
+    found: list[dict] = []
+    for w in words:
+        text = w[4].strip()
+        if not text or len(text) > 6:
+            continue
+        m = _MARKER_TOKEN.match(text)
+        if not m:
+            continue
+        yn = (w[1] + w[3]) / 2.0 / height
+        if not (0.04 <= yn <= 0.90):
+            continue
+        cx = (w[0] + w[2]) / 2.0 / width
+        if not (cx <= 0.26 or cx >= 0.68):
+            continue
+        if not _near_dash(w, words):
+            continue
+        found.append({"number": int(to_ascii_digits(m.group(1))),
+                      "y": round(yn, 4), "x": round(cx, 4)})
+    seen: dict[int, dict] = {}
+    for m in sorted(found, key=lambda z: z["y"]):
+        seen.setdefault(m["number"], m)
+    return sorted(seen.values(), key=lambda z: z["y"])
+
+
+def page_markers(pdf: Path, page_no: int) -> list[dict]:
+    width, height, words = page_text_words(pdf, page_no)
+    return markers_from_words(width, height, words)
+
+
+def pdf_is_text_based(pdf: Path, sample: int = 6) -> bool:
+    """True for born-digital PDFs with a real text layer.
+
+    Screenshot-based sheets have almost no text (only a few dashes/numbers), so
+    their marker bands are the only reliable structure. Text PDFs have hundreds
+    of characters per page; for those, whole-page extraction is much safer than
+    treating every dashed number near an edge as a question marker.
+    """
+    pm = _pymupdf()
+    if pm is not None:
+        doc = pm.open(pdf)
+        try:
+            lengths = [len(doc[i].get_text("text").strip())
+                       for i in range(min(sample, doc.page_count))]
+        finally:
+            doc.close()
+    else:
+        lengths = []
+        for i in range(1, sample + 1):
+            try:
+                out = subprocess.run(
+                    ["pdftotext", "-f", str(i), "-l", str(i), str(pdf), "-"],
+                    capture_output=True, timeout=20).stdout
+                lengths.append(len(out.decode("utf-8", "ignore").strip()))
+            except (OSError, subprocess.SubprocessError):
+                break
+    if not lengths:
+        return False
+    lengths.sort()
+    return lengths[len(lengths) // 2] >= 300
+
+
+def renumber_sequential(records: list[dict]) -> list[dict]:
+    """Assign 1..N in PDF reading order (used when the user knows the count)."""
+    ordered = document_order(records)
+    for n, rec in enumerate(ordered, start=1):
+        rec["number"] = n
+    return ordered
+
+
+def page_has_content_above(pdf: Path, page_no: int, y_norm: float) -> bool:
+    """True when a page starts with content before its first marker (=> continuation)."""
+    pm = _pymupdf()
+    if pm is None:
+        return False
+    doc = pm.open(pdf)
+    try:
+        if not (1 <= page_no <= doc.page_count):
+            return False
+        page = doc[page_no - 1]
+        H = page.rect.height
+        cut = y_norm * H
+        for img in page.get_images(full=True):
+            try:
+                r = page.get_image_bbox(img)
+            except Exception:  # noqa: BLE001
+                continue
+            if r.y1 <= cut + 2 and (r.y1 - r.y0) > 40 and (r.x1 - r.x0) > 30:
+                return True
+        words = [w for w in page.get_text("words")
+                 if w[1] >= 0.06 * H and w[3] <= cut - 2]
+        return len(words) >= 15
+    finally:
+        doc.close()
+
+
+def plan_bands(markers_by_page: dict[int, list[dict]],
+               continuation_pages: set[int]) -> list[dict]:
+    """Turn marker positions into full-width crop bands in reading order.
+
+    A band is ``{"page","y0","y1","number","continuation"}``; the first band of
+    a page whose top contains content is a continuation of the previous one.
+    """
+    bands: list[dict] = []
+    last_primary: int | None = None
+    for page in sorted(markers_by_page):
+        marks = sorted(markers_by_page[page], key=lambda m: m["y"])
+        if not marks:
+            continue
+        if page in continuation_pages and last_primary is not None:
+            y1 = max(0.0, marks[0]["y"] - 0.003)
+            if y1 > 0.03:
+                bands.append({"page": page, "y0": 0.0, "y1": y1,
+                              "number": None, "continuation": True,
+                              "owner": last_primary})
+        for i, m in enumerate(marks):
+            y0 = max(0.0, m["y"] - 0.003)
+            y1 = (marks[i + 1]["y"] - 0.003) if i + 1 < len(marks) else 1.0
+            if y1 <= y0 + 0.004:
+                y1 = min(1.0, y0 + 0.02)
+            bands.append({"page": page, "y0": y0, "y1": y1,
+                          "number": None, "continuation": False,
+                          "owner": None})
+            last_primary = len(bands) - 1
+    n = 0
+    for b in bands:
+        if not b["continuation"]:
+            n += 1
+            b["number"] = n
+    for b in bands:
+        if b["continuation"]:
+            owner = b.get("owner")
+            b["number"] = bands[owner]["number"] if owner is not None else None
+    return [b for b in bands if b["number"] is not None]
+
+
+def _garbled_ratio(text: str) -> float:
+    """Fraction of letters that are Arabic presentation forms (broken ToUnicode)."""
+    letters = [c for c in text or "" if c.isalpha()]
+    if not letters:
+        return 0.0
+    bad = sum(1 for c in letters
+              if 0xFB50 <= ord(c) <= 0xFDFF or 0xFE70 <= ord(c) <= 0xFEFF)
+    return bad / len(letters)
+
+
+def _table_is_useful(rows: list[list[str]]) -> bool:
+    if not rows:
+        return False
+    ncols = max(len(r) for r in rows)
+    nonempty = sum(1 for row in rows for c in row if c and str(c).strip())
+    if len(rows) < 2 or ncols < 2 or nonempty < 4:
+        return False
+    text = " ".join(str(c) for row in rows for c in row if c)
+    return _garbled_ratio(text) <= 0.35
+
+
+def page_tables(pdf: Path, page_no: int) -> list[dict]:
+    """Extract textual tables (PyMuPDF) as normalized rows; [] for image PDFs."""
+    pm = _pymupdf()
+    if pm is None:
+        return []
+    doc = pm.open(pdf)
+    try:
+        page = doc[page_no - 1]
+        W, H = page.rect.width, page.rect.height
+        if len(page.get_text("text").strip()) < 40:
+            return []  # image-only page: no textual tables to rebuild
+        try:
+            finder = page.find_tables()
+        except Exception:  # noqa: BLE001 - optional detector
+            return []
+        out: list[dict] = []
+        for t in getattr(finder, "tables", []):
+            try:
+                rows = t.extract()
+            except Exception:  # noqa: BLE001
+                continue
+            rows = [["" if c is None else str(c).strip() for c in row]
+                    for row in (rows or [])]
+            if not _table_is_useful(rows):
+                continue
+            x0, y0, x1, y1 = t.bbox
+            out.append({"bbox": [x0 / W, y0 / H, x1 / W, y1 / H], "rows": rows})
+        return out
+    finally:
+        doc.close()
+
+
 def cross_check(rec: dict, layer: dict) -> list[str]:
     """Compare a VLM question record with its text-layer counterpart.
 
@@ -767,9 +1028,14 @@ def normalize_bbox(bbox, w: int, h: int, pad_frac: float = 0.02) -> tuple[int, i
     return (int(x0 * w), int(y0 * h), int(x1 * w), int(y1 * h))
 
 
-def extract_page(page_img: Path, model: str, raw_dir: Path) -> list[dict]:
+def extract_page(page_img: Path, model: str, raw_dir: Path,
+                 expected_total: int | None = None) -> list[dict]:
     """Return the list of question dicts found on one page image."""
-    reply = vlm_json(page_img, PAGE_PROMPT.replace("{subjects}", "، ".join(TAG_SUBJECTS)), model)
+    prompt = PAGE_PROMPT.replace("{subjects}", "، ".join(TAG_SUBJECTS))
+    if expected_total:
+        prompt += (f"\nتوجه: تعداد کل سوال‌های این فایل {expected_total} است؛ "
+                   "همهٔ سوال‌های این صفحه را کامل و بدون ادغام استخراج کن.")
+    reply = vlm_json(page_img, prompt, model)
     raw_dir.mkdir(parents=True, exist_ok=True)
     raw_dir.joinpath(page_img.stem + ".json").write_text(reply, encoding="utf-8")
 
@@ -851,9 +1117,29 @@ def _parse_correct(raw) -> int | None:
     return v if 1 <= v <= 4 else None
 
 
-def extract_answer_page(page_img: Path, model: str, raw_dir: Path) -> list[dict]:
+def _correct_from_explanation(text: str) -> int | None:
+    """Best-effort correct-option extraction from a solution's wording."""
+    text = text or ""
+    patterns = [
+        r"پاسخ\s*:?\s*گزین(?:ه|ۀ|هٔ)\s*[«\"”']?\s*([1-4۱-۴])",
+        r"گزین(?:ه|ۀ|هٔ)\s*[«\"”']?\s*([1-4۱-۴])\s*[»\"”']?\s*(?:صحیح|درست)",
+        r"گزین(?:ه|ۀ|هٔ)\s*[«\"”']?\s*([1-4۱-۴])\s*[»\"”']?\s*:?\s*(?:کاملاً\s*)?(?:درست|صحیح)",
+    ]
+    for pat in patterns:
+        m = re.search(pat, text)
+        if m:
+            return _parse_correct(m.group(1))
+    return None
+
+
+def extract_answer_page(page_img: Path, model: str, raw_dir: Path,
+                         expected_total: int | None = None) -> list[dict]:
     """Return the list of answer-sheet records found on one page image."""
-    reply = vlm_json(page_img, ANSWER_PROMPT, model)
+    prompt = ANSWER_PROMPT
+    if expected_total:
+        prompt += (f"\nتوجه: تعداد کل پاسخ‌های این فایل {expected_total} است؛ "
+                   "همهٔ پاسخ‌های این صفحه را کامل و بدون ادغام استخراج کن.")
+    reply = vlm_json(page_img, prompt, model)
     raw_dir.mkdir(parents=True, exist_ok=True)
     raw_dir.joinpath(page_img.stem + ".json").write_text(reply, encoding="utf-8")
 
@@ -878,6 +1164,8 @@ def extract_answer_page(page_img: Path, model: str, raw_dir: Path) -> list[dict]
         opts = [str(o).strip() for o in (q.get("options") or []) if str(o).strip()]
         expl = str(q.get("explanation") or "").strip()
         correct = _parse_correct(q.get("correct"))
+        if correct is None:
+            correct = _correct_from_explanation(expl)
         if num is None:
             if correct is None and not text and not opts:
                 # no printed number and no answer marker: a continuation of
@@ -918,6 +1206,404 @@ def extract_answer_page(page_img: Path, model: str, raw_dir: Path) -> list[dict]
             "figure_image": None,
         })
     return out
+
+
+# ---------------------------------------------------------------------------
+# band extraction (one question per VLM call, guided by text-layer markers)
+# ---------------------------------------------------------------------------
+
+BAND_EXAM_PROMPT = """این تصویر فقط یک سوال از یک آزمون فارسی است. شمارهٔ ترتیبی این سوال {number} است (شمارهٔ چاپ‌شدهٔ داخل تصویر ممکن است چیز دیگری باشد؛ آن را نادیده بگیر). فقط JSON:
+{"text":"صورت کامل سوال بدون شماره","options":["گزینه۱","گزینه۲","گزینه۳","گزینه۴"],"subject":"زیست‌شناسی","difficulty":"medium","figure_bboxes":[[0.1,0.2,0.5,0.4]],"table_bboxes":[]}
+
+قواعد:
+۱) فقط همین یک سوال را استخراج کن؛ به سوال بعدی یا قبلی کاری نداشته باش.
+۲) فرمول‌ها را با LaTeX و داخل $...$ بنویس؛ در JSON هر بک‌اسلش را دوبار بنویس.
+۳) bboxها نرمال‌شده بین ۰ و ۱ و **نسبت به همین تصویر** هستند (۰=چپ/بالا).
+۴) اگر چند شکل/نمودار تصویری دارد، همه را در «figure_bboxes» بده. اگر جدول تصویری دارد، bbox آن را در «table_bboxes» بده. اگر هیچ‌کدام نیست، آرایهٔ خالی بده.
+۵) subject را از این درس‌ها انتخاب کن: {subjects}.
+۶) difficulty فقط یکی از: easy، medium، hard، very_hard.
+۷) بدون توضیح، فقط JSON."""
+
+BAND_EXAM_CONT_PROMPT = """این تصویر «ادامهٔ سوال شماره {number}» است که از صفحهٔ قبل شروع شده. فقط JSON:
+{"text":"ادامهٔ صورت سوال","options":["ادامهٔ گزینه‌ها اگر هست"],"figure_bboxes":[],"table_bboxes":[]}
+قواعد: فقط بخش ادامه را بنویس؛ فرمول‌ها داخل $...$؛ bboxها نسبت به همین تصویر؛ بدون توضیح."""
+
+BAND_ANSWER_PROMPT = """این تصویر فقط بلوک «پاسخ سوال شماره {number}» است. شمارهٔ چاپ‌شدهٔ داخل تصویر (مثل ۹۱) شمارهٔ کتاب است و مهم نیست. فقط JSON:
+{"correct":2,"question_text":null,"options":null,"explanation":"شرح کامل حل","figure_bboxes":[],"table_bboxes":[]}
+
+قواعد:
+۱) فقط پاسخ همین یک سوال را استخراج کن.
+۲) correct را از سربرگ «پاسخ: گزینۀ ...» بگیر (۱ تا ۴)؛ اگر نبود null.
+۳) question_text را فقط اگر صورت سوال در همین بلوک تکرار شده بنویس، وگرنه null. options را فقط اگر هر چهار گزینه چاپ شده‌اند بده.
+۴) explanation را کامل بنویس؛ فرمول‌ها با LaTeX داخل $...$ و هر بک‌اسلش دوبار.
+۵) bboxها نرمال ۰..۱ نسبت به همین تصویر. همهٔ شکل‌ها را در figure_bboxes و جدول‌های تصویری را در table_bboxes بده؛ وگرنه [].
+۶) جعبه‌های دانش/کارت‌های حاشیه‌ای و تست‌های داخل آن‌ها جزو پاسخ نیستند.
+۷) بدون توضیح، فقط JSON."""
+
+BAND_ANSWER_CONT_PROMPT = """این تصویر «ادامهٔ پاسخ سوال شماره {number}» از صفحهٔ قبل است. فقط JSON:
+{"explanation":"ادامهٔ تشریحی","figure_bboxes":[],"table_bboxes":[]}
+قواعد: فقط ادامهٔ حل را بنویس؛ فرمول‌ها داخل $...$؛ bboxها نسبت به همین تصویر؛ بدون توضیح."""
+
+
+HEADER_PROMPT = """این تصویر بالای یک بلوک پاسخ است. در سربرگ رنگی آن معمولاً «پاسخ: گزینه ...» نوشته شده است. فقط JSON:
+{"correct":3,"header":"متن سربرگ"}
+اگر گزینه در سربرگ مشخص نیست، correct را null بگذار. بدون توضیح."""
+
+
+def _read_header_correct(band_img: Path, model: str) -> int | None:
+    from PIL import Image
+
+    tmp = band_img.with_name(band_img.stem + "_header.jpg")
+    try:
+        with Image.open(band_img) as im:
+            W, H = im.size
+            im.crop((0, 0, W, max(1, int(0.22 * H)))).save(tmp, quality=90)
+        try:
+            reply = vlm_json(tmp, HEADER_PROMPT, model)
+        finally:
+            tmp.unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001 - header OCR is best effort
+        return None
+    data = _parse_band_reply(reply)
+    correct = _parse_correct(data.get("correct"))
+    if correct is None:
+        correct = _correct_from_explanation(str(data.get("header") or ""))
+    return correct
+
+
+def _parse_band_reply(reply: str) -> dict:
+    text = (reply or "").strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S).strip()
+    data = None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", text, re.S)
+        if m:
+            try:
+                data = json.loads(m.group(0))
+            except json.JSONDecodeError:
+                data = None
+    if isinstance(data, list):
+        data = data[0] if data and isinstance(data[0], dict) else None
+    if isinstance(data, dict):
+        for key in ("question", "answer"):
+            if isinstance(data.get(key), dict):
+                data = data[key]
+                break
+    return data if isinstance(data, dict) else {}
+
+
+def _band_prompt(number: int, is_ans: bool, continuation: bool) -> str:
+    if is_ans:
+        tmpl = BAND_ANSWER_CONT_PROMPT if continuation else BAND_ANSWER_PROMPT
+    else:
+        tmpl = BAND_EXAM_CONT_PROMPT if continuation else BAND_EXAM_PROMPT
+    prompt = tmpl.replace("{number}", str(number))
+    return prompt.replace("{subjects}", "، ".join(TAG_SUBJECTS))
+
+
+def _band_reply_ok(data: dict, is_ans: bool, continuation: bool) -> bool:
+    if not isinstance(data, dict) or not data:
+        return False
+    if is_ans:
+        if str(data.get("explanation") or "").strip():
+            return True
+        return (not continuation) and data.get("correct") is not None
+    if str(data.get("text") or "").strip():
+        return True
+    return bool([o for o in (data.get("options") or []) if str(o).strip()])
+
+
+def extract_band(band_img: Path, number: int, is_ans: bool, continuation: bool,
+                 model: str, raw_dir: Path, tag: str) -> dict:
+    import time as _time
+
+    prompt = _band_prompt(number, is_ans, continuation)
+    reply = ""
+    data: dict = {}
+    for attempt in range(3):
+        try:
+            reply = vlm_json(band_img, prompt, model)
+        except QPrepError:
+            if attempt >= 2:
+                raise
+            _time.sleep(1.5 * (attempt + 1))
+            continue
+        data = _parse_band_reply(reply)
+        if _band_reply_ok(data, is_ans, continuation):
+            break
+        if attempt < 2:
+            _time.sleep(1.0 * (attempt + 1))
+    if is_ans and not continuation and _parse_correct(data.get("correct")) is None:
+        correct = _correct_from_explanation(str(data.get("explanation") or ""))
+        if correct is None:
+            correct = _read_header_correct(band_img, model)
+        if correct is not None:
+            data["correct"] = correct
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    (raw_dir / f"{tag}.json").write_text(reply, encoding="utf-8")
+    return data
+
+
+def _band_boxes(value) -> list[list[float]]:
+    """Normalize a model reply's bbox list (single bbox is accepted too)."""
+    if not value:
+        return []
+    if isinstance(value, (list, tuple)) and len(value) == 4 and all(
+            isinstance(v, (int, float)) for v in value):
+        value = [value]
+    out: list[list[float]] = []
+    for bb in value if isinstance(value, list) else []:
+        if not isinstance(bb, (list, tuple)) or len(bb) != 4:
+            continue
+        try:
+            box = [max(0.0, min(1.0, float(v))) for v in bb]
+        except (TypeError, ValueError):
+            continue
+        if box[2] - box[0] >= 0.01 and box[3] - box[1] >= 0.01:
+            out.append(box)
+    return out
+
+
+def _crop_band_boxes(band_img: Path, f_dir: Path, tag: str,
+                     boxes: list[list[float]], label: str = "fig") -> list[str]:
+    from PIL import Image
+
+    saved: list[str] = []
+    if not boxes:
+        return saved
+    with Image.open(band_img) as im:
+        W, H = im.size
+        for k, bb in enumerate(boxes, start=1):
+            x0, y0, x1, y1 = bb
+            box = (int(x0 * W), int(y0 * H), int(x1 * W), int(y1 * H))
+            if box[2] - box[0] < 8 or box[3] - box[1] < 8:
+                continue
+            name = f"{tag}_{label}{k}.jpg"
+            f_dir.mkdir(parents=True, exist_ok=True)
+            im.crop(box).save(f_dir / name, quality=92)
+            saved.append(f"figures/{name}")
+    return saved
+
+
+def _crop_band(page_img: Path, y0: float, y1: float, out_path: Path) -> bool:
+    from PIL import Image
+
+    with Image.open(page_img) as im:
+        W, H = im.size
+        box = (0, int(y0 * H), W, int(y1 * H))
+        if box[3] - box[1] < 10:
+            return False
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        im.crop(box).save(out_path, quality=90)
+    return True
+
+
+def visual_header_markers(page_img: Path) -> list[dict]:
+    """Detect the dark-blue question/answer number squares (born-digital sheets).
+
+    These sheets put the printed number in a small dark-blue square at the right
+    edge of every question/answer block. Counting those squares is far more
+    reliable than scanning raw text-layer numbers (which also catch page numbers,
+    years and fraction parts).
+    """
+    try:
+        from PIL import Image
+        im = Image.open(page_img).convert("RGB")
+    except (OSError, ValueError):
+        return []
+    W, H = im.size
+    x0 = int(W * 0.80)
+    pix = im.load()
+    rows: list[int] = []
+    for y in range(H):
+        count = 0
+        for x in range(x0, W):
+            r, g, b = pix[x, y]
+            if r < 60 and g < 60 and b > 60 and b > r + 20 and b > g + 20:
+                count += 1
+        if count >= 5:
+            rows.append(y)
+    groups: list[tuple[int, int]] = []
+    if rows:
+        start = prev = rows[0]
+        for y in rows[1:]:
+            if y - prev > 10:
+                groups.append((start, prev))
+                start = y
+            prev = y
+        groups.append((start, prev))
+    return [{"y": round(((a + b) / 2.0) / H, 4)}
+            for a, b in groups if 20 <= b - a <= 80]
+
+
+def preprocess_bands(pdf: Path, root: Path, pages_dir: Path, indices: list[int],
+                     expected_count: int | None, model: str, is_ans: bool,
+                     concurrency: int, report,
+                     visual: bool = False) -> tuple[list[dict], list[dict], dict] | None:
+    """Extract questions/answers one marker band at a time.
+
+    ``visual=True`` uses the dark-blue number squares instead of text-layer
+    markers (needed for born-digital math sheets). Returns
+    ``(records, pages_meta, info)`` or ``None`` when no usable markers were
+    found (the caller should fall back to whole-page extraction).
+    """
+    markers_by_page: dict[int, list[dict]] = {}
+    continuation_pages: set[int] = set()
+    if visual:
+        for i in indices:
+            marks = visual_header_markers(pages_dir / f"page-{i:04d}.jpg")
+            if marks:
+                markers_by_page[i] = [{"number": 0, "y": m["y"]} for m in marks]
+    else:
+        for i in indices:
+            try:
+                marks = page_markers(pdf, i + 1)
+            except Exception:  # noqa: BLE001 - best effort
+                marks = []
+            if marks:
+                markers_by_page[i] = marks
+    total = sum(len(v) for v in markers_by_page.values())
+    if total < 1:
+        return None
+
+    if not visual:
+        first_page = min(indices)
+        for i, marks in markers_by_page.items():
+            if i > first_page:
+                first_y = min(m["y"] for m in marks)
+                try:
+                    if page_has_content_above(pdf, i + 1, first_y):
+                        continuation_pages.add(i)
+                except Exception:  # noqa: BLE001
+                    pass
+    bands = plan_bands(markers_by_page, continuation_pages)
+    if not bands:
+        return None
+
+    tables_by_page = {i: page_tables(pdf, i + 1) for i in indices}
+    raw_dir = root / "raw"
+    q_dir = root / "questions"
+    f_dir = root / "figures"
+    report("extract", 0, len(bands), f"استخراج {len(bands)} بلوک با نشانگرها…")
+
+    def one(bi: int, band: dict):
+        page = band["page"]
+        page_img = pages_dir / f"page-{page:04d}.jpg"
+        if band["continuation"]:
+            img = raw_dir / f"band-cont-{bi:03d}.jpg"
+        else:
+            img = q_dir / f"q{band['number']:03d}_p{page:04d}.jpg"
+        if not _crop_band(page_img, band["y0"], band["y1"], img):
+            return bi, band, None, {}
+        data = extract_band(img, band["number"], is_ans, band["continuation"],
+                            model, raw_dir, f"band-{bi:03d}")
+        return bi, band, img, data
+
+    results: dict[int, tuple] = {}
+    workers = max(1, min(concurrency, len(bands)))
+    if workers == 1:
+        for bi, band in enumerate(bands):
+            results[bi] = one(bi, band)
+            report("extract", bi + 1, len(bands), f"{bi + 1} از {len(bands)} بلوک استخراج شد")
+    else:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(one, bi, b): bi for bi, b in enumerate(bands)}
+            done = 0
+            for fut in as_completed(futs):
+                bi = futs[fut]
+                try:
+                    results[bi] = fut.result()
+                except Exception:  # noqa: BLE001 - keep the batch alive
+                    results[bi] = (bi, bands[bi], None, {})
+                done += 1
+                report("extract", done, len(bands), f"{done} از {len(bands)} بلوک استخراج شد")
+
+    records: dict[int, dict] = {}
+    order: list[int] = []
+    for bi, band in enumerate(bands):
+        _bi, band, img, data = results.get(bi, (bi, band, None, {}))
+        number = band["number"]
+        if band["continuation"]:
+            owner = records.get(number)
+            if owner is None:
+                continue
+            if is_ans:
+                extra = str(data.get("explanation") or "").strip()
+                if extra:
+                    owner["explanation"] = (owner.get("explanation", "") + "\n" + extra).strip()
+                if owner.get("correct") is None:
+                    owner["correct"] = (_parse_correct(data.get("correct"))
+                                        or _correct_from_explanation(extra))
+            else:
+                extra = str(data.get("text") or "").strip()
+                if extra:
+                    owner["text"] = (owner.get("text", "") + "\n" + extra).strip()
+                opts = [str(o).strip() for o in (data.get("options") or []) if str(o).strip()]
+                if opts:
+                    owner["options"] = list(owner.get("options") or []) + opts
+            if img is not None:
+                owner["figure_images"].extend(
+                    _crop_band_boxes(img, f_dir, f"q{number:03d}_p{band['page']:04d}c",
+                                     _band_boxes(data.get("figure_bboxes")), "cfig"))
+                owner["figure_images"].extend(
+                    _crop_band_boxes(img, f_dir, f"q{number:03d}_p{band['page']:04d}c",
+                                     _band_boxes(data.get("table_bboxes")), "ctab"))
+            for tab in tables_by_page.get(band["page"], []):
+                cy = (tab["bbox"][1] + tab["bbox"][3]) / 2.0
+                if band["y0"] <= cy <= band["y1"]:
+                    owner["tables"].append({k: tab[k] for k in ("bbox", "rows")})
+            continue
+
+        answer_expl = str(data.get("explanation") or "").strip() if is_ans else ""
+        answer_correct = _parse_correct(data.get("correct")) if is_ans else None
+        if is_ans and answer_correct is None:
+            answer_correct = _correct_from_explanation(answer_expl)
+        rec = {
+            "number": number,
+            "page": band["page"],
+            "text": str(data.get("text") or "").strip(),
+            "options": [str(o).strip() for o in (data.get("options") or []) if str(o).strip()],
+            "subject": normalize_subject(data.get("subject")) if not is_ans else "",
+            "difficulty": normalize_difficulty(data.get("difficulty")) if not is_ans else "",
+            "correct": answer_correct,
+            "explanation": answer_expl,
+            "figure_images": [],
+            "figure_bboxes": [],
+            "tables": [],
+            "question_image": f"questions/{img.name}" if img is not None else None,
+            "page_image": f"pages/page-{band['page']:04d}.jpg",
+            "source_number": data.get("printed_number") or data.get("number"),
+        }
+        if img is not None:
+            rec["figure_images"].extend(
+                _crop_band_boxes(img, f_dir, f"q{number:03d}_p{band['page']:04d}",
+                                 _band_boxes(data.get("figure_bboxes")), "fig"))
+            rec["figure_images"].extend(
+                _crop_band_boxes(img, f_dir, f"q{number:03d}_p{band['page']:04d}",
+                                 _band_boxes(data.get("table_bboxes")), "tab"))
+        for tab in tables_by_page.get(band["page"], []):
+            cy = (tab["bbox"][1] + tab["bbox"][3]) / 2.0
+            if band["y0"] <= cy <= band["y1"]:
+                rec["tables"].append({k: tab[k] for k in ("bbox", "rows")})
+        records[number] = rec
+        order.append(number)
+
+    all_records = [records[n] for n in order if n in records]
+    for rec in all_records:
+        rec["figure_bboxes"] = []
+    counts: dict[int, int] = {}
+    for rec in all_records:
+        counts[rec["page"]] = counts.get(rec["page"], 0) + 1
+    pages_meta = [{"page": i, "image": f"pages/page-{i:04d}.jpg",
+                   "count": counts.get(i, 0)} for i in indices]
+    info = {"mode": "visual" if visual else "markers", "marker_count": total,
+            "expected_count": expected_count,
+            "count_mismatch": bool(expected_count and total != expected_count)}
+    return all_records, pages_meta, info
 
 
 # ---------------------------------------------------------------------------
@@ -992,7 +1678,8 @@ def _crop_from_pixel_box(page_img: Path, box, out_path: Path) -> bool:
 
 
 def _page_records(pdf: Path, page_img: Path, page_no: int, root: Path, model: str,
-                  is_ans: bool, use_textlayer: bool) -> tuple[list[dict], dict]:
+                  is_ans: bool, use_textlayer: bool,
+                  expected_total: int | None = None) -> tuple[list[dict], dict]:
     """Extract one page (text layer + VLM), crop images, return (recs, page_meta)."""
     raw_dir = root / "raw"
     q_dir = root / "questions"
@@ -1008,8 +1695,8 @@ def _page_records(pdf: Path, page_img: Path, page_no: int, root: Path, model: st
         (raw_dir / f"page-{page_no:04d}.layer.json").write_text(
             json.dumps(layer, ensure_ascii=False, indent=1), encoding="utf-8")
     try:
-        qs = (extract_answer_page(page_img, model, raw_dir) if is_ans
-              else extract_page(page_img, model, raw_dir))
+        qs = (extract_answer_page(page_img, model, raw_dir, expected_total) if is_ans
+              else extract_page(page_img, model, raw_dir, expected_total))
     except QPrepError as e:
         return [], {"page": page_no, "image": f"pages/page-{page_no:04d}.jpg",
                     "error": str(e), "count": 0}
@@ -1022,6 +1709,10 @@ def _page_records(pdf: Path, page_img: Path, page_no: int, root: Path, model: st
 
     with Image.open(page_img) as im:
         W, H = im.size
+    try:
+        text_tables = page_tables(pdf, page_no + 1)
+    except Exception:  # noqa: BLE001 - best effort
+        text_tables = []
 
     recs: list[dict] = []
     unk = 0
@@ -1035,13 +1726,23 @@ def _page_records(pdf: Path, page_img: Path, page_no: int, root: Path, model: st
                 else f"x{unk:03d}")
         unk += 1
         qname = f"q{ntag}_p{page_no:04d}.jpg"
+        rec["figure_images"] = []
+        rec.setdefault("tables", [])
         if qb and _crop_from_pixel_box(page_img, qb, q_dir / qname):
             rec["question_image"] = f"questions/{qname}"
         if rec.get("has_figure") and fb:
             fname = f"q{ntag}_p{page_no:04d}.jpg"
             if _crop_save(page_img, fb, f_dir / fname):
                 rec["figure_image"] = f"figures/{fname}"
+                rec["figure_images"].append(rec["figure_image"])
         rec["page_image"] = f"pages/page-{page_no:04d}.jpg"
+        # attach textual tables whose centre falls inside the question band
+        qn = rec.get("question_bbox")
+        if isinstance(qn, (list, tuple)) and len(qn) == 4:
+            for tab in text_tables:
+                cy = (tab["bbox"][1] + tab["bbox"][3]) / 2.0
+                if float(qn[1]) - 0.02 <= cy <= float(qn[3]) + 0.02:
+                    rec["tables"].append({k: tab[k] for k in ("bbox", "rows")})
 
         if use_textlayer:
             lay = layer.get(rec["number"])
@@ -1055,10 +1756,27 @@ def _page_records(pdf: Path, page_img: Path, page_no: int, root: Path, model: st
     return recs, {"page": page_no, "image": f"pages/page-{page_no:04d}.jpg", "count": len(qs)}
 
 
+def _ensure_image_lists(records: list[dict]) -> None:
+    """Normalize old single-image records to ``figure_images`` lists."""
+    for rec in records:
+        imgs = rec.get("figure_images")
+        if not isinstance(imgs, list):
+            imgs = []
+        single = rec.get("figure_image")
+        if single and single not in imgs:
+            imgs.insert(0, single)
+        rec["figure_images"] = imgs
+        if imgs:
+            rec["figure_image"] = imgs[0]
+        rec.setdefault("tables", [])
+        rec.setdefault("figure_bboxes", [])
+
+
 def preprocess(pdf: Path, store: Path, model: str = DEFAULT_MODEL, dpi: int = DEFAULT_DPI,
                force: bool = False, progress=None, use_textlayer: bool = True,
                concurrency: int = DEFAULT_CONCURRENCY, kind: str = "exam",
-               page_range: tuple[int, int] | None = None) -> dict:
+               page_range: tuple[int, int] | None = None,
+               expected_count: int | None = None) -> dict:
     """Preprocess one PDF into the store; returns its meta dict.
 
     kind="exam" processes a question paper, kind="answers" an answer sheet
@@ -1094,60 +1812,87 @@ def preprocess(pdf: Path, store: Path, model: str = DEFAULT_MODEL, dpi: int = DE
 
     all_questions: list[dict] = []
     pages_meta: list[dict] = []
+    band_info: dict | None = None
+    text_based = pdf_is_text_based(pdf)
 
-    def process_one(i: int) -> tuple[list[dict], dict]:
-        """Extract one page and crop its images."""
-        return _page_records(pdf, pages_dir / f"page-{i:04d}.jpg", i,
-                             root, model, is_ans, use_textlayer)
-
-    workers = max(1, min(concurrency, count))
-    report("extract", 0, count, f"استخراج {count} صفحه با {workers} کار موازی…")
-    results: dict[int, tuple[list[dict], dict]] = {}
-    if workers == 1:
-        for i in indices:
-            results[i] = process_one(i)
-            report("extract", i + 1, count, f"صفحه {i + 1} از {count} استخراج شد")
+    band = None
+    if text_based:
+        band = preprocess_bands(pdf, root, pages_dir, indices, expected_count, model,
+                                is_ans, concurrency, report, visual=True)
     else:
-        from concurrent.futures import ThreadPoolExecutor, as_completed
+        band = preprocess_bands(pdf, root, pages_dir, indices, expected_count, model,
+                                is_ans, concurrency, report, visual=False)
+    if band is not None:
+        all_questions, pages_meta, band_info = band
+        if not is_ans:
+            report("tag", 0, len(all_questions), "تگ‌گذاری درسی و سطح سختی…")
+            tag_questions(all_questions, model, progress=report)
+            report("tag", len(all_questions), len(all_questions), "تگ‌گذاری انجام شد")
+    else:
+        def process_one(i: int) -> tuple[list[dict], dict]:
+            """Extract one page and crop its images."""
+            return _page_records(pdf, pages_dir / f"page-{i:04d}.jpg", i,
+                                 root, model, is_ans, use_textlayer,
+                                 expected_total=expected_count)
 
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futures = {ex.submit(process_one, i): i for i in indices}
-            done = 0
-            for fut in as_completed(futures):
-                i = futures[fut]
-                try:
-                    results[i] = fut.result()
-                except Exception as e:  # noqa: BLE001 - keep the batch alive
-                    results[i] = ([], {"page": i, "image": f"pages/page-{i:04d}.jpg",
-                                       "error": str(e), "count": 0})
-                done += 1
-                report("extract", done, count, f"{done} از {count} صفحه استخراج شد")
+        workers = max(1, min(concurrency, count))
+        report("extract", 0, count, f"استخراج {count} صفحه با {workers} کار موازی…")
+        results: dict[int, tuple[list[dict], dict]] = {}
+        if workers == 1:
+            for i in indices:
+                results[i] = process_one(i)
+                report("extract", i + 1, count, f"صفحه {i + 1} از {count} استخراج شد")
+        else:
+            from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    for i in indices:
-        recs, pmeta = results.get(i, ([], {"page": i, "count": 0}))
-        if pmeta.get("error"):
-            report("extract", i + 1, count, f"خطای صفحه {i + 1}: {pmeta['error']}")
-        for rec in recs:
-            # answer sheets: a numberless block continues the previous solution
-            if rec.get("continuation"):
-                if is_ans and all_questions and rec.get("explanation"):
-                    last = all_questions[-1]
-                    last["explanation"] = (last.get("explanation", "") + "\n"
-                                           + rec["explanation"]).strip()
-                continue
-            all_questions.append(rec)
-        pages_meta.append(pmeta)
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futures = {ex.submit(process_one, i): i for i in indices}
+                done = 0
+                for fut in as_completed(futures):
+                    i = futures[fut]
+                    try:
+                        results[i] = fut.result()
+                    except Exception as e:  # noqa: BLE001 - keep the batch alive
+                        results[i] = ([], {"page": i, "image": f"pages/page-{i:04d}.jpg",
+                                           "error": str(e), "count": 0})
+                    done += 1
+                    report("extract", done, count, f"{done} از {count} صفحه استخراج شد")
 
-    all_questions = document_order(all_questions)
-    if not is_ans:
-        report("tag", 0, len(all_questions), "تگ‌گذاری درسی و سطح سختی…")
-        tag_questions(all_questions, model, progress=report)
-        report("tag", len(all_questions), len(all_questions), "تگ‌گذاری انجام شد")
-    if is_ans and all_questions and all(r.get("number") is None for r in all_questions):
-        # sheets with no printed question numbers: one block per question,
-        # in document order
-        for k, r in enumerate(all_questions, 1):
-            r["number"] = k
+        for i in indices:
+            recs, pmeta = results.get(i, ([], {"page": i, "count": 0}))
+            if pmeta.get("error"):
+                report("extract", i + 1, count, f"خطای صفحه {i + 1}: {pmeta['error']}")
+            for rec in recs:
+                # answer sheets: a numberless block continues the previous solution
+                if rec.get("continuation"):
+                    if is_ans and all_questions and rec.get("explanation"):
+                        last = all_questions[-1]
+                        last["explanation"] = (last.get("explanation", "") + "\n"
+                                               + rec["explanation"]).strip()
+                    continue
+                all_questions.append(rec)
+            pages_meta.append(pmeta)
+
+        if expected_count:
+            # printed labels in text PDFs are often book numbers, not the
+            # sequential exam order; the user supplied the exact count
+            all_questions = renumber_sequential(all_questions)
+        else:
+            all_questions = document_order(all_questions)
+            if is_ans and all_questions and all(r.get("number") is None for r in all_questions):
+                for k, r in enumerate(all_questions, 1):
+                    r["number"] = k
+        band_info = {
+            "mode": "pages",
+            "marker_count": None,
+            "expected_count": expected_count,
+            "count_mismatch": bool(expected_count and len(all_questions) != expected_count),
+        }
+        if not is_ans:
+            report("tag", 0, len(all_questions), "تگ‌گذاری درسی و سطح سختی…")
+            tag_questions(all_questions, model, progress=report)
+            report("tag", len(all_questions), len(all_questions), "تگ‌گذاری انجام شد")
+    _ensure_image_lists(all_questions)
     meta = {
         "source": str(pdf),
         "file": pdf.name,
@@ -1158,6 +1903,10 @@ def preprocess(pdf: Path, store: Path, model: str = DEFAULT_MODEL, dpi: int = DE
         "page_count": count,
         "page_range": list(page_range) if page_range else None,
         "count": len(all_questions),
+        "expected_count": expected_count,
+        "marker_count": (band_info or {}).get("marker_count"),
+        "count_mismatch": bool((band_info or {}).get("count_mismatch")),
+        "extraction_mode": (band_info or {}).get("mode", "pages"),
         "suspect_count": sum(1 for r in all_questions if r.get("suspect")),
         "edited_count": sum(1 for r in all_questions if r.get("edited")),
         "tagged_count": sum(1 for r in all_questions if r.get("subject")),
@@ -1196,6 +1945,32 @@ def reprocess_pages(store: Path, slug: str, pages: list[int], model: str | None 
             report("render", 0, 0, f"رندر صفحهٔ {p + 1}…")
             render_pages(pdf, pages_dir, meta.get("dpi", DEFAULT_DPI), first=p + 1, last=p + 1)
 
+    all_indices = sorted(int(p.stem.split("-")[1]) for p in pages_dir.glob("page-*.jpg"))
+    if set(want) == set(all_indices):
+        band = preprocess_bands(pdf, root, pages_dir, all_indices,
+                                meta.get("expected_count"), model, is_ans,
+                                concurrency, report,
+                                visual=pdf_is_text_based(pdf))
+        if band is not None:
+            records, band_pages, info = band
+            records = document_order(records)
+            for k, r in enumerate(records, 1):
+                r["number"] = k
+            _ensure_image_lists(records)
+            meta["questions"] = records
+            meta["count"] = len(records)
+            meta["marker_count"] = info.get("marker_count")
+            meta["count_mismatch"] = info.get("count_mismatch")
+            meta["extraction_mode"] = info.get("mode", "markers")
+            meta["suspect_count"] = sum(1 for r in records if r.get("suspect"))
+            meta["pages"] = band_pages
+            (root / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1),
+                                            encoding="utf-8")
+            _update_index(store, meta)
+            report("done", len(records), len(records),
+                   f"{len(records)} {item_label} ذخیره شد")
+            return meta
+
     workers = max(1, min(concurrency, len(want)))
     report("extract", 0, len(want), f"استخراج دوبارهٔ {len(want)} صفحه…")
     new: dict[int, list[dict]] = {}
@@ -1203,7 +1978,8 @@ def reprocess_pages(store: Path, slug: str, pages: list[int], model: str | None 
 
     def one(p: int) -> None:
         recs, pm = _page_records(pdf, pages_dir / f"page-{p:04d}.jpg", p,
-                                 root, model, is_ans, use_textlayer)
+                                 root, model, is_ans, use_textlayer,
+                                 expected_total=meta.get("expected_count"))
         new[p] = recs
         pmeta[p] = pm
 
@@ -1244,7 +2020,11 @@ def reprocess_pages(store: Path, slug: str, pages: list[int], model: str | None 
     if is_ans and folded and all(r.get("number") is None for r in folded):
         for k, r in enumerate(folded, 1):
             r["number"] = k
-    folded = document_order(folded)
+    if meta.get("expected_count"):
+        folded = renumber_sequential(folded)
+    else:
+        folded = document_order(folded)
+    _ensure_image_lists(folded)
 
     meta["questions"] = folded
     meta["count"] = len(folded)
@@ -1284,6 +2064,9 @@ def _update_index(store: Path, meta: dict) -> None:
         "source": meta["source"],
         "kind": meta.get("kind", "exam"),
         "count": meta.get("count", 0),
+        "expected_count": meta.get("expected_count"),
+        "marker_count": meta.get("marker_count"),
+        "count_mismatch": bool(meta.get("count_mismatch")),
         "suspect_count": meta.get("suspect_count", 0),
         "edited_count": meta.get("edited_count", 0),
         "page_count": meta.get("page_count", 0),
@@ -1309,6 +2092,101 @@ def load_meta(store: Path, slug: str) -> dict:
     if not path.is_file():
         raise QPrepError(f"no such processed exam: {slug}")
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _figure_paths(q: dict) -> list[str]:
+    imgs = q.get("figure_images")
+    if not isinstance(imgs, list):
+        imgs = []
+    single = q.get("figure_image")
+    if single and single not in imgs:
+        imgs.insert(0, single)
+    q["figure_images"] = imgs
+    return imgs
+
+
+def _sync_figure_paths(q: dict) -> list[str]:
+    imgs = q.get("figure_images")
+    if not isinstance(imgs, list):
+        imgs = _figure_paths(q)
+    q["figure_image"] = imgs[0] if imgs else None
+    q["has_figure"] = bool(imgs)
+    return imgs
+
+
+def _mark_question_edited(q: dict, meta: dict) -> None:
+    import datetime
+
+    q["edited"] = True
+    q["figure_edited"] = True
+    q["edited_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+    q.pop("suspect", None)
+    q.pop("warnings", None)
+    meta["suspect_count"] = sum(1 for r in meta.get("questions", []) if r.get("suspect"))
+    meta["edited_count"] = sum(1 for r in meta.get("questions", []) if r.get("edited"))
+
+
+def _save_meta(store: Path, slug: str, meta: dict) -> None:
+    (store / slug / "meta.json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    _update_index(store, meta)
+
+
+def add_figure_image(store: Path, slug: str, page: int, number: int,
+                     png_b64: str) -> dict:
+    """Append a user-cropped image to a question's ``figure_images`` list."""
+    import base64
+    from PIL import Image
+
+    meta, q = _load_question_for_edit(store, slug, page, number)
+    try:
+        data = base64.b64decode(png_b64.split(",", 1)[-1])
+    except Exception as e:  # noqa: BLE001
+        raise QPrepError(f"invalid image data: {e}")
+    if len(data) < 100:
+        raise QPrepError("empty image")
+
+    imgs = _figure_paths(q)
+    k = 1
+    while True:
+        name = f"figures/q{number:03d}_p{page:04d}_a{k}.jpg"
+        if name not in imgs and not (store / slug / name).exists():
+            break
+        k += 1
+    out = store / slug / name
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(".png")
+    tmp.write_bytes(data)
+    with Image.open(tmp) as im:
+        im.convert("RGB").save(out, quality=92)
+    tmp.unlink(missing_ok=True)
+
+    imgs.append(name)
+    _sync_figure_paths(q)
+    _mark_question_edited(q, meta)
+    _save_meta(store, slug, meta)
+    return q
+
+
+def delete_figure_image(store: Path, slug: str, page: int, number: int,
+                        rel: str) -> dict:
+    """Remove one image from a question's gallery (and its file if unused)."""
+    meta, q = _load_question_for_edit(store, slug, page, number)
+    imgs = _figure_paths(q)
+    if rel not in imgs:
+        raise QPrepError("image not found")
+    imgs.remove(rel)
+    _sync_figure_paths(q)
+    still_used = any(
+        rel in (r.get("figure_images") or []) or r.get("figure_image") == rel
+        for r in meta.get("questions", []))
+    if not still_used:
+        path = store / slug / rel
+        if path.is_file():
+            path.unlink()
+    _mark_question_edited(q, meta)
+    _save_meta(store, slug, meta)
+    return q
 
 
 def recrop_figure(store: Path, slug: str, page: int, number: int,
@@ -1348,20 +2226,12 @@ def recrop_figure(store: Path, slug: str, page: int, number: int,
         im.crop(box).save(out, quality=92)
 
     q["figure_bbox"] = [round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4)]
-    q["figure_image"] = name
-    q["has_figure"] = True
-    q["figure_edited"] = True
-    q["edited"] = True
-
-    import datetime
-
-    q["edited_at"] = datetime.datetime.now().isoformat(timespec="seconds")
-    q.pop("suspect", None)
-    q.pop("warnings", None)
-    meta["suspect_count"] = sum(1 for r in meta.get("questions", []) if r.get("suspect"))
-    meta["edited_count"] = sum(1 for r in meta.get("questions", []) if r.get("edited"))
-    (store / slug / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
-    _update_index(store, meta)
+    imgs = _figure_paths(q)
+    if name not in imgs:
+        imgs.insert(0, name)
+    _sync_figure_paths(q)
+    _mark_question_edited(q, meta)
+    _save_meta(store, slug, meta)
     return q
 
 
@@ -1374,7 +2244,8 @@ def _load_question_for_edit(store: Path, slug: str, page: int, number: int):
 
 
 def edit_figure_pixels(store: Path, slug: str, page: int, number: int,
-                       ops: list[dict], reset_base: bool = False) -> dict:
+                       ops: list[dict], reset_base: bool = False,
+                       index: int = 0) -> dict:
     """Apply white-out edits to a question's figure image.
 
     ``ops`` is a list of shapes in normalized (0..1) coordinates of the *current*
@@ -1386,7 +2257,13 @@ def edit_figure_pixels(store: Path, slug: str, page: int, number: int,
 
     meta, q = _load_question_for_edit(store, slug, page, number)
 
-    name = q.get("figure_image")
+    imgs = _figure_paths(q)
+    if 0 <= index < len(imgs):
+        name = imgs[index]
+    elif imgs:
+        name = imgs[0]
+    else:
+        name = None
     fig_path = store / slug / name if name else None
 
     if reset_base or not fig_path or not fig_path.is_file():
@@ -1429,28 +2306,18 @@ def edit_figure_pixels(store: Path, slug: str, page: int, number: int,
     fig_path.parent.mkdir(parents=True, exist_ok=True)
     fig.save(fig_path, quality=92)
 
-    q["figure_image"] = name
-    q["has_figure"] = True
-    q["figure_edited"] = True
-    q["edited"] = True
-    import datetime
-
-    q["edited_at"] = datetime.datetime.now().isoformat(timespec="seconds")
-    q.pop("suspect", None)
-    q.pop("warnings", None)
-    meta["suspect_count"] = sum(1 for r in meta.get("questions", []) if r.get("suspect"))
-    meta["edited_count"] = sum(1 for r in meta.get("questions", []) if r.get("edited"))
-    (store / slug / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
-    _update_index(store, meta)
+    if name not in imgs:
+        imgs.insert(0, name)
+    _sync_figure_paths(q)
+    _mark_question_edited(q, meta)
+    _save_meta(store, slug, meta)
     return q
 
 
 def replace_figure_image(store: Path, slug: str, page: int, number: int,
-                         png_b64: str) -> dict:
-    """Replace a question's figure with a base64-encoded PNG produced in the UI
-    (after crop + erase). Marks the question as human-edited."""
+                         png_b64: str, index: int = 0) -> dict:
+    """Replace (or add) one image in a question's gallery from a UI crop."""
     import base64
-    import datetime
 
     meta, q = _load_question_for_edit(store, slug, page, number)
     try:
@@ -1460,7 +2327,13 @@ def replace_figure_image(store: Path, slug: str, page: int, number: int,
     if len(data) < 100:
         raise QPrepError("empty image")
 
-    name = q.get("figure_image") or f"figures/q{number:03d}_p{page:04d}.jpg"
+    imgs = _figure_paths(q)
+    if 0 <= index < len(imgs):
+        name = imgs[index]
+    elif imgs:
+        name = imgs[0]
+    else:
+        name = f"figures/q{number:03d}_p{page:04d}.jpg"
     out = store / slug / name
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(".png")
@@ -1472,17 +2345,11 @@ def replace_figure_image(store: Path, slug: str, page: int, number: int,
         im.convert("RGB").save(out, quality=92)
     tmp.unlink(missing_ok=True)
 
-    q["figure_image"] = name
-    q["has_figure"] = True
-    q["figure_edited"] = True
-    q["edited"] = True
-    q["edited_at"] = datetime.datetime.now().isoformat(timespec="seconds")
-    q.pop("suspect", None)
-    q.pop("warnings", None)
-    meta["suspect_count"] = sum(1 for r in meta.get("questions", []) if r.get("suspect"))
-    meta["edited_count"] = sum(1 for r in meta.get("questions", []) if r.get("edited"))
-    (store / slug / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
-    _update_index(store, meta)
+    if name not in imgs:
+        imgs.insert(0, name)
+    _sync_figure_paths(q)
+    _mark_question_edited(q, meta)
+    _save_meta(store, slug, meta)
     return q
 
 
@@ -1589,7 +2456,8 @@ def cmd_process(args) -> int:
         meta = preprocess(pdf, Path(args.store), model=args.model, dpi=args.dpi,
                           force=args.force, progress=progress, use_textlayer=not args.no_textlayer,
                           concurrency=args.concurrency, kind=args.kind,
-                          page_range=page_range)
+                          page_range=page_range,
+                          expected_count=getattr(args, "count", None))
     except QPrepError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
@@ -1656,6 +2524,8 @@ def main() -> int:
     p.add_argument("--no-textlayer", action="store_true", help="skip the PDF text-layer cross-check")
     p.add_argument("--kind", choices=("exam", "answers"), default="exam",
                    help="exam = question paper, answers = answer sheet")
+    p.add_argument("--count", type=int, default=None,
+                   help="expected number of questions (enables marker-guided bands)")
     p.add_argument("--first", type=int, default=None, metavar="N",
                    help="first page to process (1-based, default 1)")
     p.add_argument("--last", type=int, default=None, metavar="N",

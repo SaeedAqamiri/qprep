@@ -1,3 +1,4 @@
+import io
 import json
 import sys
 import tempfile
@@ -64,6 +65,23 @@ class MatchingTests(unittest.TestCase):
         issues = eb.match_answers([q], [a1, a2], {"q#0": "a#1"})
         self.assertEqual(issues, [])
         self.assertEqual(q["correct"], 2)
+
+
+class OptionGridTests(unittest.TestCase):
+    def test_short_options_use_four_columns(self):
+        self.assertEqual(eb._option_grid(["1", "2", "3", "4"]), (1, 4))
+
+    def test_medium_options_use_two_columns(self):
+        opts = ["۱۲۳۴۵۶", "abc", "def", "ghi"]
+        self.assertEqual(eb._option_grid(opts), (2, 2))
+
+    def test_long_options_use_one_column(self):
+        opts = ["۱۲۳۴۵۶۷۸۹۰۱۲۳۴۵۶", "b", "c", "d"]
+        self.assertEqual(eb._option_grid(opts), (4, 1))
+
+    def test_compact_profile_caps_columns(self):
+        rows, cols = eb._option_grid(["1", "2", "3", "4"], max_cols=2)
+        self.assertEqual((rows, cols), (2, 2))
 
 
 class VariantTests(unittest.TestCase):
@@ -138,6 +156,98 @@ class BundleTests(unittest.TestCase):
             self.assertEqual(manifest["seed"], 9)
             self.assertEqual(len(manifest["variants"]), 4)
             self.assertTrue(result["files"])
+
+    def _build_style_bundle(self, td: Path) -> Path:
+        store = td / "prep"
+        self._write_meta(store, "exam1", "exam", [
+            {"number": 1, "page": 0, "text": "Q1", "options": ["1", "2", "3", "4"]},
+            {"number": 2, "page": 0, "text": "Q2", "options": ["10", "20", "30", "40"]},
+        ])
+        self._write_meta(store, "ans1", "answers", [
+            {"number": 1, "page": 0, "text": "", "options": [],
+             "correct": 2, "explanation": "شرح یک"},
+            {"number": 2, "page": 0, "text": "", "options": [],
+             "correct": 1, "explanation": "شرح دو"},
+        ])
+        selections = [
+            {"slug": "exam1", "idx": 0, "page": 0, "number": 1},
+            {"slug": "exam1", "idx": 1, "page": 0, "number": 2},
+            {"slug": "ans1", "idx": 0, "page": 0, "number": 1},
+            {"slug": "ans1", "idx": 1, "page": 0, "number": 2},
+        ]
+        out = td / "bundle.zip"
+        eb.build_bundle(store, selections, out, title="Test", count=1, seed=3,
+                        shuffle_questions=False, shuffle_options=False)
+        return out
+
+    def test_generated_exam_uses_reference_style(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = self._build_style_bundle(Path(td))
+            with zipfile.ZipFile(out) as zf:
+                docx = zf.read("exam-v1.docx")
+            with zipfile.ZipFile(io.BytesIO(docx)) as dz:
+                xml = dz.read("word/document.xml").decode("utf-8")
+            self.assertIn('w:ascii="Vazirmatn"', xml)
+            self.assertIn("<w:bidiVisual", xml)
+            self.assertIn('<w:jc w:val="start"/>', xml)
+            self.assertIn("۱ـ ", xml)
+            self.assertEqual(xml.count("<w:tbl>"), 2)
+            self.assertEqual(xml.count("<w:gridCol"), 8)
+
+    def test_generated_answer_sheet_is_descriptive(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = self._build_style_bundle(Path(td))
+            with zipfile.ZipFile(out) as zf:
+                docx = zf.read("answers-v1.docx")
+            with zipfile.ZipFile(io.BytesIO(docx)) as dz:
+                xml = dz.read("word/document.xml").decode("utf-8")
+            self.assertIn("پاسخ: گزینۀ", xml)
+            self.assertNotIn("<w:tbl>", xml)
+            self.assertIn('w:ascii="Vazirmatn"', xml)
+
+
+class XmlSafetyTests(unittest.TestCase):
+    def test_control_characters_are_removed(self):
+        self.assertEqual(eb._xml_safe("a\x00b\x01c\x0b"), "abc")
+        self.assertEqual(eb._xml_safe(None), "")
+
+
+class MultiImageTableTests(unittest.TestCase):
+    def test_multiple_images_and_table_are_rendered(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            store = Path(td) / "prep"
+            d = store / "exam1"
+            (d / "figures").mkdir(parents=True)
+            for name in ("a.jpg", "b.jpg"):
+                Image.new("RGB", (12, 12), "white").save(d / "figures" / name)
+            meta = {
+                "slug": "exam1", "file": "exam1.pdf", "kind": "exam",
+                "count": 1, "page_count": 1,
+                "questions": [{
+                    "number": 1, "page": 0, "text": "Q",
+                    "options": ["1", "2", "3", "4"],
+                    "figure_image": "figures/a.jpg",
+                    "figure_images": ["figures/a.jpg", "figures/b.jpg"],
+                    "tables": [{"bbox": [0, 0.1, 1, 0.2],
+                                "rows": [["cellOne", "cellTwo"], ["x", "y"]]}],
+                }],
+            }
+            (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False),
+                                         encoding="utf-8")
+            out = Path(td) / "bundle.zip"
+            eb.build_bundle(store, [{"slug": "exam1", "idx": 0, "page": 0,
+                                     "number": 1}], out, title="T", count=1,
+                            seed=1, shuffle_questions=False, shuffle_options=False)
+            with zipfile.ZipFile(out) as zf:
+                docx = zf.read("exam-v1.docx")
+            with zipfile.ZipFile(io.BytesIO(docx)) as dz:
+                xml = dz.read("word/document.xml").decode("utf-8")
+            self.assertEqual(xml.count("<w:drawing>"), 2)
+            self.assertIn("<w:tbl>", xml)
+            self.assertIn("cellOne", xml)
+            self.assertIn("cellTwo", xml)
 
 
 if __name__ == "__main__":
